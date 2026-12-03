@@ -58,8 +58,34 @@ def _build_message(con: sqlite3.Connection) -> str | None:
         lines.append(f"看空标的方向: {', '.join(shorts[:10])}")
     if not resonances and not longs and not shorts:
         lines.append("今日无共振/方向信号（中性）。")
+    # 国家队区间口径（refined）: 从报告 CD 取最近活跃日中枢与区间,避免与网页口径不一致
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        from core.config import REPORT_DIR as _RD
+        rp = sorted(_Path(_RD).glob("report_*.html"), key=lambda x: x.stat().st_mtime)
+        if rp:
+            import re as _re
+            html = rp[-1].read_text(encoding="utf-8")
+            m = _re.search(r"var CD = (\{.*?\});\nvar C", html, _re.S)
+            if m:
+                nt = _json.loads(m.group(1)).get("nt", {})
+                low, high = (nt.get("low") or []), (nt.get("high") or [])
+                eff, base = nt.get("theta_effective"), nt.get("theta")
+                last = nt.get("last_active")
+                if low and high and last:
+                    dates = nt.get("dates") or []
+                    idx = dates.index(last) if last in dates else -1
+                    mid = (nt.get("daily") or [0])[idx]
+                    lo, hi_ = low[idx], high[idx]
+                    if lo or hi_:
+                        lines.append(f"国家队（{last}）：中枢 {mid:+,.0f} 亿，"
+                                     f"区间 {lo:+,.0f}~{hi_:+,.0f} 亿"
+                                     + (f"，θ={eff:.2f}" if eff else ""))
+    except Exception:
+        pass  # 报告缺失/格式变化不影响主推送
     lines.append("")
-    lines.append("（份额变化仅证明大资金申赎，归因国家队需官宣+季报锚点验证；不构成投资建议）")
+    lines.append("（份额变化仅证明大资金申赎；国家队为 ETF 级多证据估算区间，含非国家队资金，不构成投资建议）")
     return "\n".join(lines)
 
 

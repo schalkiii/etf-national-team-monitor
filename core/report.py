@@ -16,7 +16,8 @@ from pathlib import Path
 
 from core.config import ETF_POOL, REPORT_DIR, CORE_CODES, PROJECT_ROOT
 from core.analysis import combined_core_description, compute_signals_for_date, persist_signals
-from core.nt_estimate import estimate_theta_active, estimate_nt_series, align_to_grid, pick_card_value
+from core.nt_estimate import (estimate_theta_active, estimate_nt_series_refined,
+                              align_to_grid, pick_card_value)
 from store.db import atomic_write
 
 _DISCLAIMER = "以上内容基于公开数据和量化分析，仅供参考，不构成投资建议。市场有风险，投资需谨慎。任何投资决策应结合个人风险承受能力、资金状况和投资目标独立判断，必要时咨询持牌专业机构。过往表现不预示未来收益。"
@@ -143,6 +144,15 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     ).fetchall()
     idx_map = {r["date"]: r["close"] for r in idx_rows}
 
+    # 跟踪指数收盘序列（各 ETF 回撤语境;一次查询装配,避免 N+1）
+    tracked_codes = sorted({ETF_POOL[c]["index"] for c in CORE_CODES})
+    idx_by_code: dict[str, dict[str, float]] = {k: {} for k in tracked_codes}
+    for r in con.execute(
+            "SELECT index_code, date, close FROM index_daily WHERE index_code IN (%s) "
+            "AND close IS NOT NULL ORDER BY date" % ",".join("?" * len(tracked_codes)),
+            tracked_codes):
+        idx_by_code[r["index_code"]][r["date"]] = r["close"]
+
     margin_rows = con.execute(
         "SELECT date, fin_balance_yi FROM margin_daily ORDER BY date"
     ).fetchall()
@@ -253,7 +263,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     # 每日各核心标的 Δ份额×当日真实收盘价 → 总净申购(亿,真实口径)
     # 折算/披露噪声日: 该标的当日份额不参与差分(读侧过滤 invalid_delta)
     daily_sql = (
-        "SELECT date, code, shares AS s, close FROM etf_daily "
+        "SELECT date, code, shares AS s, close, high, low, volume FROM etf_daily "
         "WHERE code IN (%s) AND shares IS NOT NULL AND date<=? ORDER BY date"
         % ",".join("?" * len(CORE_CODES))
     )
@@ -263,10 +273,36 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     for r in all_rows:
         by_date.setdefault(r["date"], {})[r["code"]] = (r["s"], r["close"] or 0.0)
 
-    # 估算 + 差分网格 → 披露日网格对齐
-    nt_est = estimate_nt_series(by_date, idx_map, theta_active)
+    # refined 辅证据：收盘位置（尾盘拉升形态）+ 超额量（成交额/20日均）。
+    # volume 单位"手",成交额≈volume×100×close;amount 列全空,故用价量重建（已实测对得上分钟接口）。
+    etf_features: dict[str, dict[str, dict]] = {}
+    for r in all_rows:
+        lo, hi_, close_v, vol = r["low"], r["high"], r["close"], r["volume"]
+        pos = ((close_v - lo) / (hi_ - lo)) if (lo is not None and hi_ and hi_ > lo and close_v) else 0.5
+        etf_features.setdefault(r["code"], {})[r["date"]] = {
+            "pos": round(min(1.0, max(0.0, pos)), 3),
+            "amount": (vol or 0) * 100 * (close_v or 0) / 1e8,
+        }
+    for code, dmap in etf_features.items():
+        amounts = sorted((d, v["amount"]) for d, v in dmap.items())
+        vals = [a for _, a in amounts]
+        for i, (d, a) in enumerate(amounts):
+            win = vals[max(0, i - 20):i]
+            avg20 = sum(win) / len(win) if win else a
+            dmap[d]["vol_ratio"] = round(a / avg20, 3) if avg20 else 1.0
+            del dmap[d]["amount"]
+
+    # 估算（refined：ETF 级判定 + 连续 θ + 区间）+ 差分网格 → 披露日网格对齐
+    idx_by_etf = {c: idx_by_code.get(ETF_POOL[c]["index"], {}) for c in CORE_CODES}
+    nt_est = estimate_nt_series_refined(by_date, idx_map, theta_active,
+                                        idx_by_code=idx_by_etf, etf_features=etf_features)
     nt_aligned = align_to_grid(nt_est, dates_out)
+    # theta 对外暴露基础锚点值（保持 [0.5,1.0] 契约）;
+    # 当日实际连续归因系数另设 theta_effective,供区间图注展示。
+    di = {d: i for i, d in enumerate(nt_est["dates"])}
     nt_theta_used = theta_active
+    nt_theta_effective = (nt_est["theta_daily"][di[nt_est["last_active"]]]
+                          if nt_est["last_active"] else 0.0)
 
     # 事件标记（官宣/护盘事件,markLine 用）
     event_rows = con.execute(
@@ -347,10 +383,13 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
         "structure": structure, "rotation": rotation, "detail": detail,
         "nt": {"daily": nt_aligned["daily"], "cum": nt_aligned["cum"], "total": nt_aligned["total"],
                "active": nt_est["active"], "dates": dates_out,
-               "theta": nt_theta_used, "n_active": nt_est["n_active"], "events": events_out,
+               "low": nt_aligned.get("low"), "high": nt_aligned.get("high"),
+        "theta": nt_theta_used, "n_active": nt_est["n_active"], "events": events_out,
                "n_buy": nt_est["n_buy"],
                "n_sell": nt_est["n_sell"],
                "theta_n_anchor_periods": theta_n_periods,
+               "hits": nt_est["hits"][di[nt_est["last_active"]]] if nt_est["last_active"] else [],
+               "theta_base": theta_active, "theta_effective": nt_theta_effective,
                "last_active": nt_est["last_active"]},
         "resonance_days": resonance_days,
         "landing": landing, "landing_anchor": landing_anchor,

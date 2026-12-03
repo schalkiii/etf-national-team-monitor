@@ -131,7 +131,7 @@ jobs:
 
       - name: Upload Pages artifact
         if: env.SITE_CHANGED == 'yes'
-        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # R11 钉 SHA,v3
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # R11 钉 SHA,v5.0.0
         with:
           path: site
           retention-days: 7

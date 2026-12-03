@@ -2,6 +2,12 @@ __pycache__/
 *.pyc
 .etf-ntm/
 *.db
+# R3(2026-12-03 审计)：SQLite WAL 副文件与测试缓存,避免工作区残留误提交
+*.db-wal
+*.db-shm
+*.db-journal
+.pytest_cache/
+GOAL.md
 site/*
 !site/index.html
 # git push 诊断等临时调试输出

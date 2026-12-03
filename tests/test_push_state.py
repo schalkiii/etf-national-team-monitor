@@ -34,20 +34,33 @@ class TestDirectionSignature:
         assert sig["date"] == "2026-12-02", "不应取 calendar 最新日 12-03"
         assert "510300" in sig["dirs"]
 
-    def test_no_signals_skips_push(self):
-        """signals 全空 → 指纹为空,主入口跳过推送。"""
+    def test_no_signals_skips_push(self, monkeypatch, tmp_path):
+        """R10：signals 全空 → 不发起 HTTP 请求（真验证,不再靠无 webhook 的 False）。"""
+        monkeypatch.setenv(P.FEISHU_WEBHOOK_ENV, "https://example.invalid/hook")
+        calls = []
+        monkeypatch.setattr(P.urllib.request, "urlopen",
+                            lambda *a, **k: calls.append(a) or (_ for _ in ()).throw(AssertionError))
+        monkeypatch.setattr(P, "_STATE_FILE", tmp_path / "state.json")
         con = _con()
         con.execute("INSERT OR REPLACE INTO calendar VALUES ('2026-12-03',1)")
         assert P._direction_signature(con) == {}
-        assert P.push_daily(con, force=True) is False  # 无 webhook 也是 False,但关键是 fingerprint 为空
+        assert P.push_daily(con, force=True) is False
+        assert calls == [], "空指纹必须跳过推送,不得发起任何 HTTP 请求"
 
-    def test_empty_dirs_returns_empty(self):
-        """MAX(date) 有值但无对应行（防御分支）→ 空指纹。"""
-        con = _con()
-        con.execute(
-            "INSERT INTO signals (date, code, direction, resonance) VALUES (?,?,?,?)",
-            ("2026-12-02", "510300", "LONG", "中性"),
-        )
-        con.execute("DELETE FROM signals")  # 模拟行被清理但统计缓存未更新
-        # 直接测空表场景
-        assert P._direction_signature(con) == {}
+    def test_defensive_no_rows_for_max_date(self):
+        """R10：真覆盖 MAX(date) 有值但查询无行的防御分支（轻量假连接）。"""
+        class Cur:
+            def __init__(self, one=None, all_rows=()):
+                self._one, self._all = one, all_rows
+            def fetchone(self): return self._one
+            def fetchall(self): return self._all
+
+        class FakeCon:
+            def execute(self, sql, *args):
+                if "SELECT MAX(date)" in sql:
+                    return Cur(one={"d": "2026-12-02"})
+                if "SELECT code, direction, resonance FROM signals" in sql:
+                    return Cur(all_rows=[])  # MAX 有值但无行 → 防御分支
+                raise AssertionError(f"unexpected sql: {sql}")
+
+        assert P._direction_signature(FakeCon()) == {}, "防御分支必须返回空指纹"

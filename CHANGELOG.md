@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v2.26 (2026-12-03) — 第二轮审计全量修复（R1-R11）
+
+> 依据 `AUDIT-REPORT-2026-12-03.md`，11 条建议全部落地，146 用例通过（+15）。
+
+- **R4（P0）CI 数据持久化隔离**：`Push DB snapshot` 加 `always() &&` 打底——部署侧故障（artifact 轮询超时/deploy-pages 5xx/site push 冲突）不再连带跳过当日 T+1 采集与飞书状态持久化；artifact 轮询去掉 `gh api | grep -q`（pipefail 下 SIGPIPE 误判）；两 workflow 共用 `pages-deploy` 并发组防手工部署覆盖定时部署。
+- **R7（P0）指数代码错误**：512880 证券 ETF 跟踪指数 `sh399975`（腾讯接口实测空）→ `sz399975`；新增静态守护测试（399xxx 必须 sz 前缀）。
+- **R1** 文档口径同步：AGENTS/nt_estimate docstring/report_html 判定表统一为"区间下限随锚点期数 0/1期40%、2期50%、≥3期60%~100%"；calibration θ 语义与 README 对齐；系数提为头部常量；用例数更新。
+- **R2** 小红书文案改从 `CD.nt.card` 同源取中枢/区间/θ_eff，删除旧 P90 口径表述。
+- **R5** θ 汇总 key 加 code 前缀（多标的同报告期不再互相覆盖）；渲染层卡片值只从 `nt.card` 单点取，删除二次计算与跨源回退。
+- **R8** 边界防御：refined `idx_prev` 改用差分网格前一交易日；先判采集失败再决定推送；份额解析列缺失降级不击穿链路；重试仅对网络异常 + jitter；区间全零如实渲染；card 索引缺失降级 None；空数据渲染防 TypeError；非法置信度保守归"低"；目录 fsync；busy_timeout。
+- **R9/R10** 测试补齐与假测试纠偏：新增 `test_index_codes.py`/`test_audit_fixes.py`（15 用例）；push 状态机改用 mock HTTP 真验证；防御分支用假连接真覆盖；条件包裹断言改硬断言；CLI repair 改端到端断言。
+- **R3/R6/R11** 工程治理：gitignore 补 WAL 副文件；fetch 层裸 SQL 清零（upsert 集中到 store）；阈值归位 config；action 全钉 SHA；test.yml 装运行时依赖；依赖钉 akshare==1.20.35；dependabot 月度检查；daily run summary 输出采集摘要。
+- **验证**：146 passed + 1 skipped；CLI 全链路（report/calibrate/backtest/events）通过；L1/L2/L3 验收全绿；线上部署与最新交易日验证通过。
+
 ## v2.25 (2026-12-03) — Review 修复（P0/P1/P2 全量）
 
 - **P0-1** 卖出日区间上下界反转：卖出日 nt_flow<0 时按同向缩放导致 low>high，页面/推送显示颠倒；改为排序保证 low ≤ 中枢 ≤ high，补真实卖出日回归测试。

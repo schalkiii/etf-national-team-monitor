@@ -189,13 +189,15 @@ class TestAlignInterval:
     """align_to_grid 区间对齐。"""
 
     def test_interval_aligned_and_filled(self):
+        # R10：夹具改为合法 low<=high（买入日 [7,11]、卖出日 [-5,-3]）。
         nt_est = {"dates": ["2026-01-02", "2026-01-05"],
                   "daily": [10.0, -4.0], "cum": [10.0, 6.0],
                   "total": [12.0, -5.0], "active": [1, 1],
-                  "low": [7.0, -3.0], "high": [11.0, -5.0]}
+                  "low": [7.0, -5.0], "high": [11.0, -3.0]}
         out = E.align_to_grid(nt_est, ["2026-01-02", "2026-01-03", "2026-01-05"])
-        assert out["low"] == [7.0, 0.0, -3.0]
-        assert out["high"] == [11.0, 0.0, -5.0]
+        assert out["low"] == [7.0, 0.0, -5.0]
+        assert out["high"] == [11.0, 0.0, -3.0]
+        assert all(lo <= hi for lo, hi in zip(out["low"], out["high"])), "对齐后区间不得反转"
 
 
 @pytest.mark.skipif(not (PROJECT_ROOT / "data_remote.db").exists(),
@@ -275,8 +277,9 @@ class TestCardSameSource:
             assert card["mid"] == nt["daily"][i]
             assert card["low"] == nt["low"][i]
             assert card["high"] == nt["high"][i]
-        if card["mid"] is not None and card["mid"] != 0:
-            assert card["low"] <= card["mid"] <= card["high"], "card 区间必须包含中枢"
+        # R10：夹具含回撤期大额申购,必须产生活跃日;不允许条件跳过关键断言。
+        assert card["mid"] is not None and card["mid"] != 0, "夹具应产生活跃日中枢"
+        assert card["low"] <= card["mid"] <= card["high"], "card 区间必须包含中枢"
         con.close()
 
     def test_report_html_uses_card(self):
@@ -299,9 +302,10 @@ class TestCardSameSource:
                               out_dir=d)
             html = out.read_text(encoding="utf-8")
             card = cd["nt"]["card"]
-            if card.get("mid"):
-                assert f"区间 {card['low']:+,.0f}~{card['high']:+,.0f} 亿" in html, (
-                    "HTML 区间文案必须来自 card 同源口径")
+            # R10：夹具保证有活跃日,硬断言不允许条件空转。
+            assert card.get("mid"), "夹具应产生活跃日中枢"
+            assert f"区间 {card['low']:+,.0f}~{card['high']:+,.0f} 亿" in html, (
+                "HTML 区间文案必须来自 card 同源口径")
         con.close()
 
 

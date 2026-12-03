@@ -72,13 +72,17 @@ def extract_cd(html_path: Path) -> dict:
 
 def build_content(cd: dict, date: str) -> tuple[str, str]:
     """组装小红书文案（标题≤20字,正文≤1000字）。"""
+    # R2(2026-12-03 审计)：与报告/飞书同源——一律从 cd["nt"]["card"] 取
+    # 最近活跃日的中枢/区间/θ,不再用旧 P90 口径与全局 θ（对外三套口径矛盾）。
     nt = cd.get("nt", {})
-    cum = nt.get("cum", [0])[-1] or 0
+    card = nt.get("card") or {}
+    cum = (nt.get("cum") or [0])[-1] or 0
     n_buy = nt.get("n_buy", 0)
     n_sell = nt.get("n_sell", 0)
-    theta = nt.get("theta", 1.0)
-    dates = nt.get("dates", [])
-    last_active = nt.get("last_active") or (dates[-1] if dates else date)
+    mid = card.get("mid")
+    low, high = card.get("low"), card.get("high")
+    eff = card.get("theta")
+    when = card.get("date") or nt.get("last_active") or date
 
     title = f"国家队ETF追踪 {date[5:].replace('-', '/')}"  # ≤20字
 
@@ -87,8 +91,12 @@ def build_content(cd: dict, date: str) -> tuple[str, str]:
         "",
         f"· 窗口累计估算净{'增持' if cum >= 0 else '减持'}：{abs(cum):,.0f} 亿",
         f"· 活跃交易日：{n_buy + n_sell} 天（买入 {n_buy} / 减持 {n_sell}）",
-        f"· 最近活跃日：{last_active}",
-        f"· 归因系数 θ = {theta}（核心宽基锚点标定）",
+        f"· {when} 估算中枢：{mid:+,.0f} 亿" if mid is not None else f"· {when}：数据不足",
+    ]
+    if low is not None and high is not None:
+        body_lines.append(f"· 归因区间：{low:+,.0f} ~ {high:+,.0f} 亿"
+                          + (f"（θ_eff={eff:.2f}）" if eff is not None else ""))
+    body_lines += [
         "",
         "图1：国家队估算净买入 + 核心宽基合计份额 + 上证指数",
         "图2：单基金详情（K线 + 份额日增量）",
@@ -96,8 +104,10 @@ def build_content(cd: dict, date: str) -> tuple[str, str]:
         "图5：两融余额（杠杆出清背景）",
         "图6-7：信号热力图 + 市场热度",
         "",
-        "口径说明：活跃日 = 总净申购量级进入历史 P90 分位且处于护盘语境"
-        "（回撤放量或强护盘），静默日估算为 0，不冒充。数据源：交易所官方份额披露。",
+        "口径说明：活跃日 = ETF 级四证打分（净申购分位+指数回撤+收盘位置+超额量）"
+        "≥0.55 命中；归因 θ_eff = 锚点θ×(0.45+0.55×证据分)，区间下限随锚点期数自适应"
+        "（0/1期40%、2期50%、≥3期60%~全归因100%），诚实表达含非国家队资金的不确定；"
+        "静默日估算为 0，不冒充。数据源：交易所官方份额披露。",
         "",
         "#ETF #国家队 #A股 #量化 #理财",
     ]

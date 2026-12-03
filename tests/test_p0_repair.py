@@ -116,6 +116,10 @@ class TestNoFactorInReadPath:
         assert "SPLIT_DETECT_RATIO" not in src
 
     def test_cli_has_repair_command(self):
-        """cli.py 提供 repair 子命令（存量库迁移入口）。"""
-        src = (PROJECT_ROOT / "cli.py").read_text(encoding="utf-8")
-        assert '"repair"' in src
+        """R10：repair 子命令必须真实可调用（不再只查源码字符串）。"""
+        import subprocess
+        import sys
+        out = subprocess.run([sys.executable, str(PROJECT_ROOT / "cli.py"), "--help"],
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr[-300:]
+        assert "repair" in out.stdout, "cli --help 未列出 repair 子命令"

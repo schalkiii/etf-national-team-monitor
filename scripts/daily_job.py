@@ -29,13 +29,16 @@ def main() -> int:
     from fetch.collector import daily_incremental
     from core.report import run_daily
     inc = daily_incremental(con)
-    result = run_daily(con, push=True)
+    # R8(2026-12-03 审计)：采集全灭时不得推送基于陈旧数据的信号。
+    # 原实现先 run_daily(push=True) 再判失败,失败只体现在退出码,飞书已发出。
+    fetch_failed = _should_fail_fetch(inc)
+    result = run_daily(con, push=not fetch_failed)
     print(f"incremental: {inc}")
     print(f"daily: { {k: v for k, v in result.items() if k != 'report'} }")
     print(f"report: {result.get('report')}")
     if result.get("blocked_all"):
         return 2
-    if _should_fail_fetch(inc):
+    if fetch_failed:
         print("[daily_job] ERROR: K线/份额/融资全部采集失败,退出码 1", file=sys.stderr, flush=True)
         return 1
     if inc.get("share_rows", 0) == 0:

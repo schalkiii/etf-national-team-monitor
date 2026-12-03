@@ -5,7 +5,7 @@
 θ 估计方法（分层约束）：
   已知：报告期 [t0,t1] 内 Δ总份额(复权) = 总净申购份额 S_total
         报告期汇金等主体持仓增量 ΔH = H(t1) - H(t0)
-  θ = ΔH / S_total （夹在 [0,1],不允许 >1 或 <0 的外推冒充）
+  θ = ΔH / S_total （语义约束：θ∈[0,1] 正常;θ>1=国家队增持超总增量、同期他人净赎回;θ<0 需结合 ΔS 方向判定逆势增持/减持,|θ|>3 才判数据可疑）
   多主体(汇金投资+汇金资管+证金...)合并计算国家队名义增量。
   多期锚点 → θ 的时变序列；显著漂移(>1σ)时告警重新标定。
 
@@ -151,5 +151,5 @@ def run_calibration(con: sqlite3.Connection) -> dict:
     n_anchor = con.execute("SELECT COUNT(*) FROM fund_holders").fetchone()[0]
     out["anchor_rows"] = n_anchor
     out["note"] = ("锚点录入方法: 从基金定期报告(季报/半年报/年报)前十大持有人抄录国家队主体份额(亿份),"
-                   "调用 upsert_anchor 或直接 INSERT fund_holders。θ=Δ国家队持仓/Δ总份额,约束[0,1]。")
+                   "调用 upsert_anchor 或直接 INSERT fund_holders。θ=Δ国家队持仓/Δ总份额（θ>1=他人净赎回,θ<0 结合份额方向判定,|θ|>3 判可疑）。")
     return out

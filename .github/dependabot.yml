@@ -1,0 +1,16 @@
+# R11(2026-12-03 审计)：action SHA 与依赖版本的定期升级提醒。
+# 升级 PR 必须跑完整 pytest + CLI 全链路 + 数据源实测后才可合并。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore(deps)"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore(deps)"

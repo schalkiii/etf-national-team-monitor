@@ -22,9 +22,10 @@
 ## 分层纪律（严禁跨层）
 
 ```
-fetch/   只做请求与解析,无业务逻辑
-store/   只做存取（SQLite WAL + 原子写入）
-core/    纯函数信号/校准/回测（signal_engine 不 import fetch/store）
+fetch/   只做请求与解析,无业务逻辑,不直接写库（R6：写库统一走 store.upsert_*）
+store/   只做存取（SQLite WAL + 原子写入 + upsert_* 集中写库）
+core/    nt_estimate/signal_engine 为纯函数（不 import fetch/store）;
+         calibration/backtest/report/push 为编排/IO 层
 cli.py   仅组装
 ```
 
@@ -32,7 +33,7 @@ cli.py   仅组装
 
 ```bash
 python cli.py rebuild && python cli.py report && python cli.py calibrate && python cli.py backtest && python cli.py events
-python -m pytest tests/ -q          # 121 用例（默认 python 3.13 即可,无需切环境）
+python -m pytest tests/ -q          # 128+ 用例（默认 python 3.13 即可,无需切环境）
 ```
 
 ## 信号表与热力图
@@ -65,7 +66,7 @@ python -m pytest tests/ -q          # 121 用例（默认 python 3.13 即可,无
   + `estimate_nt_series_refined`（默认,ETF 级四证判定 + 连续 θ + 区间）。report.py 取数与装配；
   HTML 模板在 `core/report_html.py`。refined 口径：逐 ETF 净申购达自身 p90（量级 0.55）+
   跟踪指数回撤≥3%（0.20）+ 收盘位置（0.15）+ 超额量（0.10）打分≥0.55 才命中；
-  θ_eff=锚点θ×(0.45+0.55×证据分),区间=中枢×[0.60,1.00]。指数收红且无回撤/尾盘拉升时
+  θ_eff=锚点θ×(0.45+0.55×证据分),区间下限随锚点期数自适应（0/1期 40%、2期 50%、≥3期 60%）~ 全归因 100%。指数收红且无回撤/尾盘拉升时
   量级证据×0.6 抑制牛市抢筹误标。阈值集中在 nt_estimate.py 头部,改口径必须同步图注/推送文案。
 - 已知数据限制：`etf_daily.amount` 全空,成交额用 volume×100×close 重建（与分钟接口对得上）；
   `fund_etf_hist_min_em` 分钟接口可取值但短时多请求被限流,不纳入日常采集链。

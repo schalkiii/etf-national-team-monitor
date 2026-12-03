@@ -254,11 +254,13 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     from core.calibration import estimate_theta
 
     # θ_active: 各锚点区间里 ΔNT>0 的正建仓期 θ 均值(截断保守区间;无锚点=1.0 全归因)
+    # R5(2026-12-03 审计)：key 加 code 前缀,避免多标的同报告期互相覆盖
+    # （原 `theta_by_period[period]` 后者覆盖前者,静默丢样本→期数变小→区间档位漂移）。
     theta_by_period: dict[str, dict] = {}
     for code in CORE_CODES:
         try:
             for period, v in estimate_theta(con, code).items():
-                theta_by_period[period] = v
+                theta_by_period[f"{code}|{period}"] = v
         except Exception:
             continue
     theta_active, theta_n_periods = estimate_theta_active(theta_by_period)
@@ -316,7 +318,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
                                         idx_by_code=idx_by_etf, etf_features=etf_features,
                                         n_anchor_periods=theta_n_periods)
     nt_aligned = align_to_grid(nt_est, dates_out)
-    # theta 对外暴露基础锚点值（保持 [0.5,1.0] 契约）;
+    # theta 对外暴露基础锚点值（P1-5/R1 契约 [0.2,1.0],下界 2026-12-03 从 0.5 放宽）;
     # 当日实际连续归因系数另设 theta_effective,供区间图注展示。
     di = {d: i for i, d in enumerate(nt_est["dates"])}
     nt_theta_used = theta_active
@@ -330,13 +332,15 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
                                                   nt_est["last_active"])
     nt_card_date = (nt_est["last_active"] if nt_card_label.startswith("最近活跃日")
                     else (dates_out[-1] if dates_out else None))
-    nt_card_idx = dates_out.index(nt_card_date) if nt_card_date in dates_out else -1
+    # R8(2026-12-03 审计)：card 日期不在对齐网格时,整条区间降级为 None,
+    # 不再 fallback -1（原实现 mid 取活跃日、low/high 取末日,自相矛盾）。
+    nt_card_idx = dates_out.index(nt_card_date) if nt_card_date in dates_out else None
     nt_card = {
         "date": nt_card_date,
         "mid": nt_card_val,
         "label": nt_card_label,
-        "low": (nt_aligned.get("low") or [None])[nt_card_idx] if nt_aligned.get("low") else None,
-        "high": (nt_aligned.get("high") or [None])[nt_card_idx] if nt_aligned.get("high") else None,
+        "low": (nt_aligned["low"][nt_card_idx] if nt_aligned.get("low") and nt_card_idx is not None else None),
+        "high": (nt_aligned["high"][nt_card_idx] if nt_aligned.get("high") and nt_card_idx is not None else None),
         "theta": nt_theta_effective,
         "hits": nt_est["hits"][di[nt_card_date]] if nt_card_date in di else [],
     }

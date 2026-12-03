@@ -76,17 +76,11 @@ def fetch_margin_szse(date_q: str) -> list[dict]:
 
 
 def upsert_margin(con: sqlite3.Connection, rows: list[dict]) -> int:
+    # R6(2026-12-03 审计)：写库集中到 store 层。
+    from store.db import upsert_margin_row
     n = 0
     for r in rows:
-        con.execute(
-            """INSERT INTO margin_daily (date, fin_balance_yi, loan_balance_yi, source)
-               VALUES (?,?,?,?)
-               ON CONFLICT(date) DO UPDATE SET
-                 fin_balance_yi=excluded.fin_balance_yi,
-                 loan_balance_yi=excluded.loan_balance_yi,
-                 source=excluded.source""",
-            (r["date"], r["fin_balance_yi"], r["loan_balance_yi"], r["source"]),
-        )
+        upsert_margin_row(con, r["date"], r["fin_balance_yi"], r["loan_balance_yi"], r["source"])
         n += 1
     con.commit()
     return n

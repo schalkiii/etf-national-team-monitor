@@ -11,6 +11,7 @@ from core.config import (
     FLOW_BUY_PCT, FLOW_SELL_PCT, INDEX_DROP_PCT,
     MARKET_COLD_PCT, MARKET_HOT_PCT,
     PRICE_POS_HIGH_PCT, PRICE_POS_LOW_PCT, RESONANCE_COUNT,
+    EXHAUSTION_YI,  # R6：耗尽闸门阈值集中到 config,不再硬编码
 )
 from core.models import Direction, FlowSource, LightColor, LightEvidence, Signal
 
@@ -151,7 +152,9 @@ def apply_confidence_rules(base_conf: str, net_flow_yi: float | None,
     SHORT 信号置信度不超过「中」——回测已证明空头高置信档不可靠
     （SHORT|中 20 日胜率仅 31%，README 回测章节）。"""
     order = ["低", "中", "高"]
-    conf = base_conf
+    # R8(2026-12-03 审计)：非法 base_conf 不再抛 ValueError 中断整批信号,
+    # 按「只降不升」红线保守归到最低档「低」。
+    conf = base_conf if base_conf in order else "低"
     idx = order.index(conf)
 
     def demote():
@@ -163,10 +166,10 @@ def apply_confidence_rules(base_conf: str, net_flow_yi: float | None,
     if direction == Direction.SHORT and idx > 1:
         idx = 1
         reasons.append("空头封顶:SHORT方向置信度不超过中(回测胜率不支持高置信空头)")
-    # 耗尽闸门：|净流|≥300亿 命中率塌陷 → 封顶低
-    if net_flow_yi is not None and abs(net_flow_yi) >= 300:
+    # 耗尽闸门：|净流|≥config.EXHAUSTION_YI 命中率塌陷 → 封顶低（R6 阈值归位）
+    if net_flow_yi is not None and abs(net_flow_yi) >= EXHAUSTION_YI:
         idx = 0
-        reasons.append(f"耗尽闸门:|净流|{abs(net_flow_yi):.0f}亿≥300亿,历史命中率塌陷,封顶低置信")
+        reasons.append(f"耗尽闸门:|净流|{abs(net_flow_yi):.0f}亿≥{EXHAUSTION_YI}亿,历史命中率塌陷,封顶低置信")
     # 灯数据缺失(灰灯为主) → 降一级
     gray = sum(1 for l in lights if l.color == LightColor.GRAY)
     if gray >= 4:

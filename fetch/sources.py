@@ -4,6 +4,7 @@ fetch 层只做请求与解析，严禁业务逻辑。"""
 from __future__ import annotations
 
 import json
+import random
 import sys
 import time
 import urllib.request
@@ -26,9 +27,13 @@ def _retry_call(fn, *args, **kwargs):
             return fn(*args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - 数据源异常统一降级
             last_exc = exc
+            # R8(2026-12-03 审计)：确定性错误(KeyError/ValueError/TypeError)重试无意义,
+            # 直接降级;仅网络/超时/IO 类异常重试,加 jitter 防多源重试风暴。
+            if isinstance(exc, (KeyError, ValueError, TypeError, AttributeError)):
+                break
             if attempt < HTTP_RETRIES:
-                time.sleep(RETRY_BACKOFF * attempt)
-    _warn(f"{getattr(fn, '__name__', fn)} 失败 {HTTP_RETRIES} 次: "
+                time.sleep(RETRY_BACKOFF * attempt + random.uniform(0, 0.5))
+    _warn(f"{getattr(fn, '__name__', fn)} 失败: "
           f"{type(last_exc).__name__}: {str(last_exc)[:200]}")
     return None
 
@@ -126,10 +131,15 @@ def sse_shares(date: str) -> dict[str, float]:
         if df is not None:
             _warn(f"sse_shares({date}) 返回空 DataFrame")
         return {}
+    # R8(2026-12-03 审计)：上游改列名时 `_retry_call` 之外的解析循环会抛 KeyError
+    # 击穿整条链。加列存在性校验,缺失即降级 {} + 告警,不中断采集。
+    if not {"基金代码", "基金份额"}.issubset(df.columns):
+        _warn(f"sse_shares({date}) 上游列变更: {list(df.columns)[:8]}")
+        return {}
     out = {}
     for _, row in df.iterrows():
-        code = str(row["基金代码"]).zfill(6)
         try:
+            code = str(row["基金代码"]).zfill(6)
             out[code] = float(row["基金份额"])
         except (TypeError, ValueError):
             continue
@@ -143,12 +153,16 @@ def szse_shares(start: str, end: str) -> dict[str, dict[str, float]]:
         if df is not None:
             _warn(f"szse_shares({start}-{end}) 返回空 DataFrame")
         return {}
+    # R8(2026-12-03 审计)：同 sse_shares,列缺失降级不抛。
+    if not {"基金代码", "日期", "基金份额"}.issubset(df.columns):
+        _warn(f"szse_shares({start}-{end}) 上游列变更: {list(df.columns)[:8]}")
+        return {}
     out: dict[str, dict[str, float]] = {}
     for _, row in df.iterrows():
-        code = str(row["基金代码"]).zfill(6)
-        date = str(row["日期"])
         try:
-            out.setdefault(code, {})[date] = float(row["基金份额"])
+            code = str(row["基金代码"]).zfill(6)
+            d = str(row["日期"])
+            out.setdefault(code, {})[d] = float(row["基金份额"])
         except (TypeError, ValueError):
             continue
     return out

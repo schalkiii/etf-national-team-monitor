@@ -41,7 +41,10 @@ W_DD = 0.20                       # 回撤语境权重
 W_POS = 0.15                      # 收盘位置权重（尾盘拉升形态）
 W_VOL = 0.10                      # 超额量权重
 THETA_EVIDENCE_FLOOR = 0.45       # θ_eff = θ_active × (floor + (1-floor)×score)
-THETA_INTERVAL_LOW = 0.60         # 区间下限系数（× θ_active × flow）
+# R1(2026-12-03 审计)：区间下限系数随锚点样本数自适应,三档集中管理。
+THETA_INTERVAL_LOW = 0.60         # ≥3 期锚点:区间下限系数（× θ_active × flow）
+THETA_INTERVAL_LOW_2P = 0.50      # 2 期锚点
+THETA_INTERVAL_LOW_1P = 0.40      # 0/1 期锚点（样本越少区间越宽）
 THETA_INTERVAL_HIGH = 1.00        # 区间上限系数（全归因上界）
 
 
@@ -73,8 +76,8 @@ def interval_low_coeff(n_anchor_periods: int | None) -> float:
     if n_anchor_periods >= 3:
         return THETA_INTERVAL_LOW
     if n_anchor_periods == 2:
-        return 0.50
-    return 0.40
+        return THETA_INTERVAL_LOW_2P
+    return THETA_INTERVAL_LOW_1P
 
 
 def _p90_threshold(total_series: list[float]) -> float | None:
@@ -133,8 +136,9 @@ def estimate_nt_series(by_date: dict[str, dict[str, tuple[float, float]]],
     for i, d1 in enumerate(date_series):
         tf = total_series[i]
         # 首差分日（i=0）前一交易日在差分网格之外 → idx_chg=None（静默,不冒充）。
-        # 注意不能用 date_series[i-1]：i=0 时 Python 负索引会回绕到末日（曾致首日误标活跃）。
-        idx_prev = sorted_dates[i] if i > 0 else None
+        # 注意不能用 date_series[i-1] 的无保护形式：i=0 时负索引回绕到末日（曾致首日误标活跃）。
+        # R8：统一用 date_series[i-1] 并显式守卫 i>0,与 refined 同语义。
+        idx_prev = date_series[i - 1] if i > 0 else None
         prev_c = idx_map.get(idx_prev) if idx_prev else None
         cur_c = idx_map.get(d1)
         idx_chg = (cur_c / prev_c - 1) * 100 if (prev_c and cur_c) else None
@@ -181,12 +185,15 @@ def estimate_nt_series_refined(
          + 超额量多证据评分,score≥REFINED_HIT_SCORE 才计入——不再全池一把尺。
       ② 归因连续化：θ_eff = θ_active × (floor + (1-floor)×score),证据越强越接近
          全归因,弱证据日自动打折——不再是 0/1 开关。
-      ③ 输出区间：low/high = 中枢×(0.60/1.00),诚实表达"含非国家队资金"的不确定。
+      ③ 输出区间：low/high = 中枢×(自适应下限/1.00),下限随锚点期数
+         0/1期 0.40、2期 0.50、≥3期 0.60（R1 口径,与图注/AGENTS 同源）,
+         诚实表达"含非国家队资金"的不确定。
 
     参数：
       idx_by_code: {code: {date: 跟踪指数收盘}} —— 回撤语境;缺失退化用上证
       etf_features: {code: {date: {"pos": 收盘位置0~1, "vol_ratio": 成交额/20日均}}}
                     —— 形态与量能辅证据;缺失项取中性值(pos=0.5, vol_ratio=1.0)
+      n_anchor_periods: 有效锚点建仓期数,决定区间下限档位;None 取 ≥3 期默认 0.60
 
     返回：legacy 字段 + low/high/theta_daily/hits（逐日命中明细,可审计）。
     """
@@ -222,7 +229,11 @@ def estimate_nt_series_refined(
     nt_low, nt_high, nt_theta_daily, nt_hits = [], [], [], []
     cum = 0.0
     for di, d1 in enumerate(date_series):
-        idx_prev = sorted_dates[di] if di > 0 else None
+        # R8(2026-12-03 审计)：idx_prev 必须取「差分网格」前一交易日。
+        # 原 sorted_dates[di] 是「披露网格」按位置取值,当某标的缺日前一日时
+        # date_series 与 sorted_dates 位置错位,idx_chg 会用错基准日。
+        # 首日 di=0 显式 None（避免 Python 负索引回绕到末日）。
+        idx_prev = date_series[di - 1] if di > 0 else None
         prev_c = idx_map.get(idx_prev) if idx_prev else None
         cur_c = idx_map.get(d1)
         idx_chg = (cur_c / prev_c - 1) * 100 if (prev_c and cur_c) else None

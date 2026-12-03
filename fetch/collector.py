@@ -15,7 +15,8 @@ from datetime import datetime, timedelta
 from core.config import ETF_POOL, INDEX_CODES, SHARE_LOOKBACK_DAYS, KLINE_LOOKBACK_DAYS
 from fetch.calendar import daterange, rebuild_calendar, trading_days
 from fetch.sources import sse_shares, szse_shares, tencent_kline
-from store.db import log_fetch
+# R6(2026-12-03 审计)：写库集中到 store 层,fetch 只做请求与解析。
+from store.db import log_fetch, upsert_index_kline, upsert_etf_kline, upsert_shares
 
 
 def backfill_klines(con: sqlite3.Connection, start: str = "2020-01-01") -> int:
@@ -34,19 +35,9 @@ def backfill_klines(con: sqlite3.Connection, start: str = "2020-01-01") -> int:
         table = "index_daily" if is_index else "etf_daily"
         for (d, o, c, h, low, vol, amt) in rows:
             if is_index:
-                con.execute(
-                    "INSERT OR REPLACE INTO index_daily (index_code, date, close, amount) VALUES (?,?,?,?)",
-                    (key, d, c, amt),
-                )
+                upsert_index_kline(con, key, d, c, amt)
             else:
-                con.execute(
-                    """INSERT INTO etf_daily (code, date, open, close, high, low, volume, amount)
-                       VALUES (?,?,?,?,?,?,?,?)
-                       ON CONFLICT(code, date) DO UPDATE SET
-                         open=excluded.open, close=excluded.close, high=excluded.high,
-                         low=excluded.low, volume=excluded.volume, amount=excluded.amount""",
-                    (key, d, o, c, h, low, vol, amt),
-                )
+                upsert_etf_kline(con, key, d, o, c, h, low, vol, amt)
         con.commit()
         ok += 1
     log_fetch(con, "tencent", "backfill_klines", ok > 0, ok)
@@ -78,11 +69,7 @@ def backfill_shares(con: sqlite3.Connection, lookback_days: int = SHARE_LOOKBACK
             if code not in ETF_POOL:
                 continue
             for d, shares in per.items():
-                con.execute(
-                    """INSERT INTO etf_daily (code, date, shares) VALUES (?,?,?)
-                       ON CONFLICT(code, date) DO UPDATE SET shares=excluded.shares""",
-                    (code, d, shares),
-                )
+                upsert_shares(con, code, d, shares)
                 stats["rows"] += 1
         sz_dates_seg = sorted({d for per in seg.values() for d in per})
         stats["szse_days"] = max(stats["szse_days"], len(sz_dates_seg))
@@ -100,11 +87,7 @@ def backfill_shares(con: sqlite3.Connection, lookback_days: int = SHARE_LOOKBACK
             if ETF_POOL[code]["market"] != "sh":
                 continue
             if code in per:
-                con.execute(
-                    """INSERT INTO etf_daily (code, date, shares) VALUES (?,?,?)
-                       ON CONFLICT(code, date) DO UPDATE SET shares=excluded.shares""",
-                    (code, d, per[code]),
-                )
+                upsert_shares(con, code, d, per[code])
                 stats["rows"] += 1
     con.commit()
     log_fetch(con, "akshare", "backfill_shares", stats["rows"] > 0,
@@ -147,11 +130,7 @@ def daily_incremental(con: sqlite3.Connection, days: int = 5) -> dict:
     for code, per in sz_all.items():
         if code in ETF_POOL:
             for d, shares in per.items():
-                con.execute(
-                    """INSERT INTO etf_daily (code, date, shares) VALUES (?,?,?)
-                       ON CONFLICT(code, date) DO UPDATE SET shares=excluded.shares""",
-                    (code, d, shares),
-                )
+                upsert_shares(con, code, d, shares)
                 rows += 1
     for d in tdays[-days:]:
         per = sse_shares(d.replace("-", ""))
@@ -159,11 +138,7 @@ def daily_incremental(con: sqlite3.Connection, days: int = 5) -> dict:
             continue
         for code in ETF_POOL:
             if ETF_POOL[code]["market"] == "sh" and code in per:
-                con.execute(
-                    """INSERT INTO etf_daily (code, date, shares) VALUES (?,?,?)
-                       ON CONFLICT(code, date) DO UPDATE SET shares=excluded.shares""",
-                    (code, d, per[code]),
-                )
+                upsert_shares(con, code, d, per[code])
                 rows += 1
     con.commit()
     # 融资余额增量（近10天）

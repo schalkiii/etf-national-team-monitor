@@ -12,7 +12,6 @@ from datetime import datetime
 from pathlib import Path
 
 from core.config import ETF_POOL, REPORT_DIR, PROJECT_ROOT
-from core.nt_estimate import pick_card_value
 from store.db import atomic_write
 
 _LIGHT_COLOR_MAP = {"红": "#d63031", "绿": "#00a65a", "灰": "#95a5a6"}
@@ -65,35 +64,30 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
     nt_n_active = nt.get("n_active") or 0
     nt_theta = nt.get("theta")
     nt_cum_last = nt["cum"][-1] if nt.get("cum") else None
-    # 卡片显示口径: 当日非活跃日时展示最近活跃日估算(标日期),避免误导性的 "+0 亿"
-    # (口径函数在 core/nt_estimate.pick_card_value,测试直接断言)
-    nt_card_val, nt_card_label = pick_card_value(nt.get("daily", []), nt.get("dates", []), nt.get("last_active"))
+    # R5(2026-12-03 审计)：卡片值只从 cd["nt"]["card"] 单一来源取,
+    # 不再二次调用 pick_card_value（原实现中枢重算、区间取 card,存在两条来源路径）。
+    nt_card = nt.get("card") or {}
+    nt_card_val = nt_card.get("mid")
+    nt_card_label = nt_card.get("label") or "最近活跃日"
     nt_last_active_date = nt.get("last_active")
     theta_note = (f"锚点 θ={nt_theta}" if nt_theta is not None else "θ 未标定（无有效锚点）")
     if nt_theta is not None:
         theta_n = nt.get("theta_n_anchor_periods")
         theta_note = (f"锚点 θ={nt_theta}（{theta_n} 个建仓期）" if theta_n
                       else f"锚点 θ={nt_theta}（单期,样本待补）")
-    # refined 口径：从 nt.card 同源取连续因子+区间（中枢/区间/θ 同一天,P0-2）。
-    # 兼容旧报告 CD 无 card 的场景：回退到 last_active 索引,绝不再取最后一天。
-    nt_card = nt.get("card") or {}
-    nt_eff = nt_card.get("theta", nt.get("theta_effective"))
+    # refined 口径：中枢/区间/θ/日期全部来自同一 card（P0-2/R5 单一来源）。
+    # 旧报告 CD 无 card 时整条区间降级为 None（不再跨源混用 last_active 的区间 + 全局 θ）。
+    nt_eff = nt_card.get("theta")
     nt_low = nt_card.get("low")
     nt_high = nt_card.get("high")
-    if nt_low is None or nt_high is None:
-        _last = nt.get("last_active")
-        _dates = nt.get("dates") or []
-        _i = _dates.index(_last) if _last in _dates else -1
-        nt_low = (nt.get("low") or [None])[_i] if nt.get("low") else None
-        nt_high = (nt.get("high") or [None])[_i] if nt.get("high") else None
-        nt_eff = ((nt.get("theta_daily") or [None])[_i] if nt.get("theta_daily")
-                  else nt.get("theta_effective"))
     nt_theta_note = ""
     if nt_eff is not None and nt_low is not None and nt_high is not None and (nt_card_val or 0) != 0:
         _when = nt_card.get("label") or ("最近活跃日 " + nt_card["date"] if nt_card.get("date") else "当日")
         nt_theta_note = (f" · {_when}归因 θ={nt_eff:.2f} · 区间 {nt_low:+,.0f}~{nt_high:+,.0f} 亿")
-    nt_head = (f"国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val):.0f} 亿</b>"
-               f"（窗口累计 {nt_cum_last:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
+    # R8(2026-12-03 审计)：空库/全 BLOCKED 时 cum/card 为 None,format(None,',.0f') 会抛 TypeError。
+    nt_cum_safe = nt_cum_last or 0.0
+    nt_head = (f"国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>"
+               f"（窗口累计 {nt_cum_safe:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
 
     # ---- 五灯共振横幅（P3）----
     ls = cd.get("lights_summary", {})
@@ -392,8 +386,8 @@ tr:hover td {{ background: var(--paper-2); }}
     </div>
     <div class="gauge">
       <div class="label">国家队估算净买入（活跃日口径）</div>
-      <div class="value">{('+' + f"{nt_card_val:,.0f}") if (nt_card_val or 0) >= 0 else f"{nt_card_val:,.0f}"}<span style="font-size:14px;color:var(--ink-3)"> 亿</span></div>
-      <div class="sub">{theta_note}{nt_theta_note} · 累计 {nt_cum_last:+,.0f} 亿 · {nt_card_label}</div>
+      <div class="value">{('+' + f"{nt_card_val or 0:,.0f}") if (nt_card_val or 0) >= 0 else f"{nt_card_val or 0:,.0f}"}<span style="font-size:14px;color:var(--ink-3)"> 亿</span></div>
+      <div class="sub">{theta_note}{nt_theta_note} · 累计 {nt_cum_safe:+,.0f} 亿 · {nt_card_label}</div>
     </div>
     <div class="gauge">
       <div class="label">上证指数距年线</div>
@@ -568,7 +562,7 @@ tr:hover td {{ background: var(--paper-2); }}
         <tr><td>市场热度</td><td>两市成交额（沪+深）60 日滚动分位</td><td class="dn">分位 ≥80%（过热）</td><td class="up">分位 ≤20%（冷清）</td></tr>
         <tr><td>融资杠杆</td><td>沪市融资余额 5 日变化率（单边口径）</td><td class="dn">≥+1%（快速加杠杆）</td><td class="up">≤−1%（快速去杠杆）</td></tr>
         <tr><td>共振判定</td><td colspan="3">同色灯 ≥3 盏 → 危险共振（红）/ 机会共振（绿），否则中性。灰灯 = 中性区间或数据缺失。</td></tr>
-        <tr><td>国家队活跃日</td><td colspan="3">ETF 级四证打分（量级/回撤/位置/量能）≥0.55 → 命中标的净申购 × θ_eff（θ_eff=锚点θ×(0.45+0.55×证据分)）累加；指数收红且无回撤、无尾盘拉升形态时量级证据×0.6 抑制牛市抢筹误标。给 60%~100% 区间,其余日记 0。</td></tr>
+        <tr><td>国家队活跃日</td><td colspan="3">ETF 级四证打分（量级/回撤/位置/量能）≥0.55 → 命中标的净申购 × θ_eff（θ_eff=锚点θ×(0.45+0.55×证据分)）累加；指数收红且无回撤、无尾盘拉升形态时量级证据×0.6 抑制牛市抢筹误标。给自适应区间（下限随锚点期数：0/1期 40%、2期 50%、≥3期 60% ~ 全归因 100%）,其余日记 0。</td></tr>
         <tr><td>份额折算清洗</td><td colspan="3">份额单日跳变 &gt;15% 进入候选：资产守恒（(1+Δ份额)×(1+Δ价) ≈ 折算比）且复权价连续 → 判折算，差分作废；次日反向大幅回归 → 判披露噪声，差分作废。原始披露值永不修改。</td></tr>
       </tbody>
     </table>

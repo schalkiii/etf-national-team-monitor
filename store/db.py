@@ -91,13 +91,72 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    # R6/C-11(2026-12-03 审计)：并发写等待,避免 CLI 残留进程持锁时直接
+    # `database is locked` 失败（2026-12-03 实测踩坑）。
+    con.execute("PRAGMA busy_timeout=30000")
     return con
 
 
 def init_db(con: sqlite3.Connection) -> None:
+    # R6(2026-12-03 审计)：先建表再写版本号,版本号用于后续迁移门禁。
+    # 当前 schema 仍为 v1；未来加列时在此按 old_version 分支执行 ALTER。
     con.executescript(_SCHEMA)
-    con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+    row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    old_version = int(row["value"]) if row else 0
+    if old_version < SCHEMA_VERSION:
+        # 迁移钩子：v0→v1 无需 ALTER（_SCHEMA 的 IF NOT EXISTS 已建齐）
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
     con.commit()
+
+    # ---- R6：写库集中到 store 层（fetch 只做请求与解析）----
+
+
+def upsert_index_kline(con: sqlite3.Connection, code: str, d: str, close: float, amount: float | None) -> None:
+    """指数日线 upsert（R6：原散落在 fetch/collector.py）。"""
+    con.execute(
+        "INSERT OR REPLACE INTO index_daily (index_code, date, close, amount) VALUES (?,?,?,?)",
+        (code, d, close, amount),
+    )
+
+
+def upsert_etf_kline(con: sqlite3.Connection, code: str, d: str,
+                     o: float, c: float, h: float, low: float, vol: float, amt: float | None) -> None:
+    """ETF K 线 upsert（保留已有 shares,只更新行情列）。"""
+    con.execute(
+        """INSERT INTO etf_daily (code, date, open, close, high, low, volume, amount)
+           VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(code, date) DO UPDATE SET
+             open=excluded.open, close=excluded.close, high=excluded.high,
+             low=excluded.low, volume=excluded.volume, amount=excluded.amount""",
+        (code, d, o, c, h, low, vol, amt),
+    )
+
+
+def upsert_margin_row(con: sqlite3.Connection, d: str, fin: float, loan: float, source: str) -> None:
+    """两融日度 upsert（R6：原散落在 fetch/margin.py）。"""
+    con.execute(
+        """INSERT INTO margin_daily (date, fin_balance_yi, loan_balance_yi, source)
+           VALUES (?,?,?,?)
+           ON CONFLICT(date) DO UPDATE SET
+             fin_balance_yi=excluded.fin_balance_yi,
+             loan_balance_yi=excluded.loan_balance_yi, source=excluded.source""",
+        (d, fin, loan, source),
+    )
+
+
+def upsert_calendar(con: sqlite3.Connection, d: str, is_trading: int = 1) -> int:
+    """交易日日历 upsert（R6：原散落在 fetch/calendar.py）。返回新增行数。"""
+    cur = con.execute("INSERT OR IGNORE INTO calendar VALUES (?, ?)", (d, is_trading))
+    return cur.rowcount
+
+
+def upsert_shares(con: sqlite3.Connection, code: str, d: str, shares: float) -> None:
+    """ETF 份额 upsert（保留已有行情列,只更新份额）。"""
+    con.execute(
+        """INSERT INTO etf_daily (code, date, shares) VALUES (?,?,?)
+           ON CONFLICT(code, date) DO UPDATE SET shares=excluded.shares""",
+        (code, d, shares),
+    )
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -110,6 +169,15 @@ def atomic_write(path: Path, data: bytes) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, str(path))
+        # C-12(2026-12-03 审计)：fsync 父目录,确保掉电后 rename 持久。
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass  # 某些文件系统不支持目录 fsync,不影响主流程
     except BaseException:
         try:
             os.unlink(tmp)

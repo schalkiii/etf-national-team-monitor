@@ -12,23 +12,25 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
-  cancel-in-progress: true
+  # R4(2026-12-03 审计)：与 daily-update.yml 共用并发组,避免手工 dispatch 与
+  # 定时部署同时消费同名 github-pages artifact 互相覆盖。
+  group: "pages-deploy"
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # R11 钉 SHA,v4
 
       - name: Prepare Pages artifact
         run: |
           test -f site/index.html || { echo "::error::site/index.html missing"; exit 1; }
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b  # R11 钉 SHA,v5
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # R11 钉 SHA,v3
         with:
           path: site
 
@@ -40,4 +42,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e  # R11 钉 SHA,v4

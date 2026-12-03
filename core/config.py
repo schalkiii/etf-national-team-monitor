@@ -35,7 +35,7 @@ ETF_POOL = {
     "159922": dict(name="中证500ETF嘉实",   market="sz", tier="ext", index="sh000905", idx_name="中证500", clean=2),
     "159845": dict(name="中证1000ETF华安",  market="sz", tier="ext", index="sh000852", idx_name="中证1000", clean=2),
     "159338": dict(name="中证A500ETF嘉实",  market="sz", tier="ext", index="sh000510", idx_name="中证A500", clean=2),
-    "512880": dict(name="证券ETF国泰",      market="sh", tier="ext", index="sh399975", idx_name="证券公司", clean=2),
+    "512880": dict(name="证券ETF国泰",      market="sh", tier="ext", index="sz399975", idx_name="证券公司", clean=2),  # 证券公司指数属深证系列,旧 sh 前缀代码腾讯接口无数据（2026-12-03 实测）
     "510880": dict(name="红利ETF华泰柏瑞",  market="sh", tier="ext", index="sh000015", idx_name="红利指数", clean=2),
     "512890": dict(name="红利低波ETF华泰柏瑞", market="sh", tier="ext", index="sh000015", idx_name="红利指数", clean=2),
     "515790": dict(name="光伏ETF华泰柏瑞",  market="sh", tier="ext", index="sh000015", idx_name="红利指数", clean=1),  # 占位,实际跟踪光伏产业
@@ -85,9 +85,9 @@ ANOMALY_SIGMA = 3.0
 ANOMALY_WINDOW = 60               # 滚动窗口交易日
 
 # 置信度纪律
-CONF_DEMOTE_ON_DIVERGENCE = True  # 口径背离只降不升
-EXHAUSTION_YI = 300               # |净流| >= 300亿 → 耗尽闸门封顶低置信
-EXHAUSTION_HIT_RATE = 0.316       # etf-tracker 回测: 该区间命中率塌陷至 31.6%
+# R6(2026-12-03 审计)：删除零引用死常量 CONF_DEMOTE_ON_DIVERGENCE / EXHAUSTION_HIT_RATE
+# （"只降不升"由 signal_engine.apply_confidence_rules 实现,命中率数据见 README 回测章）。
+EXHAUSTION_YI = 300               # |净流| >= 300亿 → 耗尽闸门封顶低置信（signal_engine 引用）
 
 # ---------------------------------------------------------------
 # 国家队主体名单（锚点校准用）

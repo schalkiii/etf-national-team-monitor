@@ -37,8 +37,9 @@ def rebuild_calendar(con: sqlite3.Connection, lookback_days: int = 900) -> int:
         dates = [k[0] for k in klines]
     added = 0
     for d in dates:
-        cur = con.execute("INSERT OR IGNORE INTO calendar VALUES (?, 1)", (d,))
-        added += cur.rowcount
+        # R6(2026-12-03 审计)：写库集中到 store 层。
+        from store.db import upsert_calendar
+        added += upsert_calendar(con, d, 1)
     con.commit()
     return added
 

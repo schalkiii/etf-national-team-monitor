@@ -18,7 +18,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "daily-update"
+  # R4(2026-12-03 审计)：与 pages.yml 共用并发组,防止手工部署覆盖当日定时部署。
+  group: "pages-deploy"
   cancel-in-progress: false
 
 env:
@@ -30,10 +31,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # R11 钉 SHA,v4
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # R11 钉 SHA,v5
         with:
           python-version: "3.13"
 
@@ -66,6 +67,21 @@ jobs:
           else
             python scripts/daily_job.py
           fi
+          # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary,
+          # 失败排查不再靠逐步骤翻日志。
+          python - <<'PYEOF'
+          import os, sqlite3
+          db = os.path.join(os.environ.get("ETF_NTM_HOME", "data"), "etf_ntm.db")
+          try:
+              con = sqlite3.connect(db)
+              n = con.execute("SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL").fetchone()[0]
+              d = con.execute("SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL").fetchone()[0]
+              con.close()
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write(f"### 采集摘要\n- 份额行数: {n}\n- 最新数据日: {d}\n")
+          except Exception as e:
+              print(f"summary 写入失败(不影响主流程): {type(e).__name__}")
+          PYEOF
 
       - name: Sync report to site
         run: |
@@ -111,11 +127,11 @@ jobs:
 
       - name: Configure Pages
         if: env.SITE_CHANGED == 'yes'
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b  # R11 钉 SHA,v5
 
       - name: Upload Pages artifact
         if: env.SITE_CHANGED == 'yes'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # R11 钉 SHA,v3
         with:
           path: site
           retention-days: 7
@@ -128,7 +144,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for i in $(seq 1 30); do
-            if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts"                  --jq '.artifacts[]? | select(.name == "github-pages") | .id' | grep -q .; then
+            # R4(2026-12-03 审计)：不用 `gh api | grep -q`——Actions 默认 shell 带
+            # -o pipefail,grep -q 命中即退会让 gh api 收 SIGPIPE(141),整条 pipeline
+            # 被误判失败。改为先取输出到变量再判空。
+            ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+              --jq '.artifacts[]? | select(.name == "github-pages") | .id')
+            if [ -n "$ids" ]; then
               echo "github-pages artifact 可见(第 ${i} 次轮询)"
               exit 0
             fi
@@ -152,7 +173,11 @@ jobs:
 
       - name: Push DB snapshot
         # P1-3：仅在采集/报告成功时推快照,失败 run 不得把半成品 DB 写进 data-snapshot
-        if: ${{ steps.daily.outcome == 'success' }}
+        # R4(2026-12-03 审计)：必须 always() 打底。GitHub Actions 对未显式调用
+        # status function 的 if 隐含 success() &&,部署侧失败(artifact 轮询超时/
+        # deploy-pages 5xx/site push 冲突)会连带跳过本步,丢当日 T+1 采集与飞书状态。
+        # always() 只保证"条件被求值",仍由 daily.outcome 约束采集成功这一前提。
+        if: ${{ always() && steps.daily.outcome == 'success' }}
         run: |
           test -s data/etf_ntm.db || { echo "无 DB 可推,跳过"; exit 0; }
           # WAL 尾部写入必须 checkpoint 到主库,否则快照丢失尾部事务

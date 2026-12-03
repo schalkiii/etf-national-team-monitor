@@ -73,7 +73,9 @@ def _build_message(con: sqlite3.Connection, nt_card: dict | None = None) -> str 
     if nt_card:
         mid, lo, hi_ = nt_card.get("mid"), nt_card.get("low"), nt_card.get("high")
         when, eff = nt_card.get("date"), nt_card.get("theta")
-        if mid is not None and lo is not None and hi_ is not None and (lo or hi_):
+        # R8(2026-12-03 审计)：只判 is not None。原 `lo or hi_` 假值判断会在
+        # 区间全零时静默丢弃文案;全零是合法（该日无活跃归因）,必须如实渲染。
+        if mid is not None and lo is not None and hi_ is not None:
             lines.append(f"国家队（{when}）：中枢 {mid:+,.0f} 亿，"
                          f"区间 {lo:+,.0f}~{hi_:+,.0f} 亿"
                          + (f"，θ={eff:.2f}" if eff else ""))

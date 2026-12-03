@@ -86,11 +86,27 @@ class TestRefinedAttribution:
         assert any(t < 0.999 for t in thetas), "θ 全为 1.0（全归因未打破）"
 
     def test_interval_contains_midpoint(self):
-        """区间 low ≤ 中枢 ≤ high（卖出日方向反转也要成立）。"""
+        """区间 low ≤ 中枢 ≤ high（买入日）。"""
         by_date, idx_map = _build_series(90, jumps={80: {"510300": 30.0}}, idx_path="down")
         est = E.estimate_nt_series_refined(by_date, idx_map, 1.0)
         for d, lo, mid, hi_ in zip(est["dates"], est["low"], est["daily"], est["high"]):
             assert lo <= mid <= hi_, f"{d}: {lo} <= {mid} <= {hi_}"
+
+    def test_sell_day_interval_ordered(self):
+        """P0-1 回归：卖出日 nt_flow<0,区间必须 low(更负) ≤ 中枢 ≤ high(较浅)。
+
+        卖出判据：当日净赎回 + 指数上涨 + 量级达全局 p90。夹具用 idx_path=up
+        让指数收红,并在第 80 日大额赎回触发卖出日,断言区间顺序不反转。
+        """
+        by_date, idx_map = _build_series(90, jumps={80: {"510300": -40.0}}, idx_path="up")
+        est = E.estimate_nt_series_refined(by_date, idx_map, 1.0)
+        sell_days = [i for i, v in enumerate(est["daily"]) if v < 0 and est["active"][i]]
+        assert sell_days, "夹具未构造出卖出日（净赎回+指数涨+达 p90）"
+        for i in sell_days:
+            lo, mid, hi_ = est["low"][i], est["daily"][i], est["high"][i]
+            assert lo <= mid <= hi_, (
+                f"卖出日区间反转: {est['dates'][i]} low={lo} mid={mid} high={hi_}")
+            assert hi_ - lo > 0, "活跃卖出日区间宽度必须 > 0"
 
     def test_interval_width_positive(self):
         """活跃日区间宽度 > 0（体现不确定性）,非活跃日全 0。"""
@@ -230,3 +246,67 @@ class TestRealDataKeyDays:
             assert rf.get("2026-11-23", 0) > 0, "refined 应识别 11-23 护盘"
         finally:
             conn.close()
+
+
+class TestCardSameSource:
+    """P0-2 回归：卡片中枢/区间/θ/日期必须来自同一天。"""
+
+    def test_card_fields_same_date(self):
+        """非活跃日时 card 指向最近活跃日,low/high/mid/theta 同源。"""
+        from core.report import _fetch_chart_data
+        import sqlite3
+        import sys
+        sys.path.insert(0, "tests")
+        import conftest
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        from store.db import init_db
+        init_db(con)
+        conftest.seed(con)
+        cd = _fetch_chart_data(con, max(r["date"] for r in con.execute(
+            "SELECT date FROM etf_daily WHERE shares IS NOT NULL")))
+        nt = cd["nt"]
+        card = nt["card"]
+        assert set(("date", "mid", "low", "high", "theta", "label")) <= card.keys()
+        di = {d: i for i, d in enumerate(nt["dates"])}
+        if card["date"] in di:
+            i = di[card["date"]]
+            assert card["mid"] == nt["daily"][i]
+            assert card["low"] == nt["low"][i]
+            assert card["high"] == nt["high"][i]
+        if card["mid"] is not None and card["mid"] != 0:
+            assert card["low"] <= card["mid"] <= card["high"], "card 区间必须包含中枢"
+        con.close()
+
+    def test_report_html_uses_card(self):
+        """HTML 卡片文案中的区间来自 card 而非最后一天。"""
+        from core.report_html import _write_html
+        import sqlite3
+        import sys
+        sys.path.insert(0, "tests")
+        import conftest
+        from store.db import init_db
+        import tempfile
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        init_db(con)
+        conftest.seed(con)
+        with tempfile.TemporaryDirectory() as d:
+            cd = _fetch_cd_for_test(con)
+            out = _write_html(con, cd["dates"][-1], [], {"label": "-", "chg5d": 0.0}, cd,
+                              out_dir=d)
+            html = out.read_text(encoding="utf-8")
+            card = cd["nt"]["card"]
+            if card.get("mid"):
+                assert f"区间 {card['low']:+,.0f}~{card['high']:+,.0f} 亿" in html, (
+                    "HTML 区间文案必须来自 card 同源口径")
+        con.close()
+
+
+def _fetch_cd_for_test(con):
+    from core.report import _fetch_chart_data
+    last = max(r["date"] for r in con.execute(
+        "SELECT date FROM etf_daily WHERE shares IS NOT NULL"))
+    return _fetch_chart_data(con, last)

@@ -10,8 +10,14 @@ from fetch.sources import tencent_kline, tencent_kline_full
 
 
 def rebuild_calendar(con: sqlite3.Connection, lookback_days: int = 900) -> int:
-    """用上证指数日线重建日历。
-    优先从库内 index_daily 恢复（腾讯接口临时限流时不阻塞）；库为空或覆盖不足时才请求腾讯。"""
+    """用上证指数日线增量补齐日历（P1-1：不再 DELETE 历史）。
+
+    优先从库内 index_daily 恢复（腾讯接口临时限流时不阻塞）；库为空或覆盖不足时才请求腾讯。
+    关键修复：daily_incremental 每次以 lookback_days=120 调用,旧实现先 DELETE FROM calendar
+    再把 ~180 自然日写回,导致 400 交易日热力图窗口与 backfill-signals --days 400 被裁剪
+    到约 120 交易日。改为 INSERT OR IGNORE 只补不删,历史日历一次写入长期保留。
+    返回本次新补入的交易日数（含已存在时不重复计入）。
+    """
     from datetime import datetime, timedelta
     want_start = (datetime.now() - timedelta(days=lookback_days * 1.5)).strftime("%Y-%m-%d")
     rows = con.execute(
@@ -29,11 +35,12 @@ def rebuild_calendar(con: sqlite3.Connection, lookback_days: int = 900) -> int:
         if not klines:
             return 0
         dates = [k[0] for k in klines]
-    con.execute("DELETE FROM calendar")
+    added = 0
     for d in dates:
-        con.execute("INSERT OR REPLACE INTO calendar VALUES (?, 1)", (d,))
+        cur = con.execute("INSERT OR IGNORE INTO calendar VALUES (?, 1)", (d,))
+        added += cur.rowcount
     con.commit()
-    return len(dates)
+    return added
 
 
 def trading_days(con: sqlite3.Connection, start: str, end: str) -> list[str]:

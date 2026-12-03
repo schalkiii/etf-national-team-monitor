@@ -43,7 +43,9 @@ def run_daily(con: sqlite3.Connection, push: bool = False) -> dict:
     signals = compute_signals_for_date(con, date)
     persist_signals(con, signals)
     combined = combined_core_description(con, date)
-    report_path = _write_html(con, date, signals, combined)
+    cd = _fetch_chart_data(con, date)
+    cd["lights_summary"] = _core_lights_summary(signals)
+    report_path = _write_html(con, date, signals, combined, cd=cd)
     result = {
         "date": date,
         "combined_5d": combined,
@@ -55,7 +57,8 @@ def run_daily(con: sqlite3.Connection, push: bool = False) -> dict:
     }
     if push:
         from core.push import push_daily as _push
-        result["pushed"] = _push(con)
+        # 直接传同源 NT 卡片,不再让 push 反向解析 HTML
+        result["pushed"] = _push(con, nt_card=cd["nt"].get("card"))
     return result
 
 
@@ -269,9 +272,24 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     )
     all_rows = [r for r in con.execute(daily_sql, (*CORE_CODES, date)).fetchall()
                 if not has_invalid or (r["code"], r["date"]) not in invalid_delta]
+    # P2-5: close 缺失不得按 0 计入（会静默少算该 ETF 当日申赎）——
+    # 按该标的最近一个有效收盘价前向填充;全历史无价则退化为 0 并留痕。
+    last_close_by_code: dict[str, float] = {}
+    missing_close_codes: set[str] = set()
     by_date: dict[str, dict[str, tuple[float, float]]] = {}
     for r in all_rows:
-        by_date.setdefault(r["date"], {})[r["code"]] = (r["s"], r["close"] or 0.0)
+        code = r["code"]
+        px = r["close"]
+        if px is None:
+            px = last_close_by_code.get(code)
+            if px is None:
+                missing_close_codes.add(code)
+                px = 0.0
+        else:
+            last_close_by_code[code] = px
+        by_date.setdefault(r["date"], {})[code] = (r["s"], px)
+    if missing_close_codes:
+        print(f"[report] WARNING: close 全缺失标的按 0 计价: {sorted(missing_close_codes)}")
 
     # refined 辅证据：收盘位置（尾盘拉升形态）+ 超额量（成交额/20日均）。
     # volume 单位"手",成交额≈volume×100×close;amount 列全空,故用价量重建（已实测对得上分钟接口）。
@@ -295,7 +313,8 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     # 估算（refined：ETF 级判定 + 连续 θ + 区间）+ 差分网格 → 披露日网格对齐
     idx_by_etf = {c: idx_by_code.get(ETF_POOL[c]["index"], {}) for c in CORE_CODES}
     nt_est = estimate_nt_series_refined(by_date, idx_map, theta_active,
-                                        idx_by_code=idx_by_etf, etf_features=etf_features)
+                                        idx_by_code=idx_by_etf, etf_features=etf_features,
+                                        n_anchor_periods=theta_n_periods)
     nt_aligned = align_to_grid(nt_est, dates_out)
     # theta 对外暴露基础锚点值（保持 [0.5,1.0] 契约）;
     # 当日实际连续归因系数另设 theta_effective,供区间图注展示。
@@ -303,6 +322,24 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     nt_theta_used = theta_active
     nt_theta_effective = (nt_est["theta_daily"][di[nt_est["last_active"]]]
                           if nt_est["last_active"] else 0.0)
+
+    # ---- 卡片同源口径（P0-2）：网页卡片与飞书推送共用同一个 card 对象 ----
+    # 非活跃日展示最近活跃日估算;中枢、区间、θ、命中明细必须来自同一天,
+    # 杜绝"最近活跃日中枢 + 当日零区间"的自相矛盾。
+    nt_card_val, nt_card_label = pick_card_value(nt_aligned["daily"], dates_out,
+                                                  nt_est["last_active"])
+    nt_card_date = (nt_est["last_active"] if nt_card_label.startswith("最近活跃日")
+                    else (dates_out[-1] if dates_out else None))
+    nt_card_idx = dates_out.index(nt_card_date) if nt_card_date in dates_out else -1
+    nt_card = {
+        "date": nt_card_date,
+        "mid": nt_card_val,
+        "label": nt_card_label,
+        "low": (nt_aligned.get("low") or [None])[nt_card_idx] if nt_aligned.get("low") else None,
+        "high": (nt_aligned.get("high") or [None])[nt_card_idx] if nt_aligned.get("high") else None,
+        "theta": nt_theta_effective,
+        "hits": nt_est["hits"][di[nt_card_date]] if nt_card_date in di else [],
+    }
 
     # 事件标记（官宣/护盘事件,markLine 用）
     event_rows = con.execute(
@@ -382,7 +419,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
         "dist_yearline": dist_yearline, "yearline": yearline, "last_close": last_close,
         "structure": structure, "rotation": rotation, "detail": detail,
         "nt": {"daily": nt_aligned["daily"], "cum": nt_aligned["cum"], "total": nt_aligned["total"],
-               "active": nt_est["active"], "dates": dates_out,
+               "active": nt_aligned["active"], "dates": dates_out,
                "low": nt_aligned.get("low"), "high": nt_aligned.get("high"),
         "theta": nt_theta_used, "n_active": nt_est["n_active"], "events": events_out,
                "n_buy": nt_est["n_buy"],
@@ -390,7 +427,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
                "theta_n_anchor_periods": theta_n_periods,
                "hits": nt_est["hits"][di[nt_est["last_active"]]] if nt_est["last_active"] else [],
                "theta_base": theta_active, "theta_effective": nt_theta_effective,
-               "last_active": nt_est["last_active"]},
+               "last_active": nt_est["last_active"], "card": nt_card},
         "resonance_days": resonance_days,
         "landing": landing, "landing_anchor": landing_anchor,
         "heatmap": heatmap, "sentiment": sentiment, "coverage": coverage,
@@ -437,9 +474,13 @@ def _overseas_snapshot(con: sqlite3.Connection) -> dict:
     return out
 
 
-def _write_html(con, date: str, signals, combined, out_dir=None) -> Path:
-    """HTML 组装委托 core/report_html.py（R10 拆分：数据与本模块在此,模板在外）。"""
+def _write_html(con, date: str, signals, combined, out_dir=None, cd=None) -> Path:
+    """HTML 组装委托 core/report_html.py（R10 拆分：数据与本模块在此,模板在外）。
+
+    cd 可由调用方预先组装并传入（run_daily 需要与推送共用同一份 NT card）。
+    """
     from core.report_html import _write_html as _render
-    cd = _fetch_chart_data(con, date)
-    cd["lights_summary"] = _core_lights_summary(signals)
+    if cd is None:
+        cd = _fetch_chart_data(con, date)
+        cd["lights_summary"] = _core_lights_summary(signals)
     return _render(con, date, signals, combined, cd, out_dir=out_dir)

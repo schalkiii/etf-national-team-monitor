@@ -22,7 +22,7 @@ from __future__ import annotations
 ACTIVE_P90_MIN_DAYS = 60     # 样本 <60 日时 p90 不可估,活跃日判定整体关闭
 ACTIVE_QUANTILE = 0.90       # 总净申购量级分位门槛
 STRONG_PROTECT_DROP_PCT = -1.0   # 强护盘语境: 指数单日跌幅 ≤ -1%
-THETA_ACTIVE_CLAMP = (0.5, 1.0)  # θ_active 保守截断区间
+THETA_ACTIVE_CLAMP = (0.2, 1.0)  # θ_active 截断区间（P1-5:下界 0.5→0.2,低占比标的不被抬高）
 THETA_ACTIVE_MIN_DELTA_NT = 5.0  # 建仓期国家队增量 <5 亿份的锚点区间不参与均值
 THETA_ACTIVE_MAX_RAW = 1.5       # 原始 θ >1.5 的区间不参与均值(异常外推)
 
@@ -60,6 +60,21 @@ def estimate_theta_active(theta_by_period: dict[str, dict]) -> tuple[float, int]
         return 1.0, 0
     lo, hi = THETA_ACTIVE_CLAMP
     return round(min(max(sum(active_thetas) / len(active_thetas), lo), hi), 3), len(active_thetas)
+
+
+def interval_low_coeff(n_anchor_periods: int | None) -> float:
+    """区间下限系数随锚点样本自适应（P1-5）。
+
+    样本越少,θ 不确定性越大,区间下限越低（越宽）：0/1 期→0.40,2 期→0.50,≥3 期→0.60。
+    n 为 None 时取 0.60（向后兼容直接调用 refined 的场景）。
+    """
+    if n_anchor_periods is None:
+        return THETA_INTERVAL_LOW
+    if n_anchor_periods >= 3:
+        return THETA_INTERVAL_LOW
+    if n_anchor_periods == 2:
+        return 0.50
+    return 0.40
 
 
 def _p90_threshold(total_series: list[float]) -> float | None:
@@ -157,7 +172,8 @@ def estimate_nt_series_refined(
         idx_map: dict[str, float],
         theta_active: float,
         idx_by_code: dict[str, dict[str, float]] | None = None,
-        etf_features: dict[str, dict[str, dict]] | None = None) -> dict:
+        etf_features: dict[str, dict[str, dict]] | None = None,
+        n_anchor_periods: int | None = None) -> dict:
     """精细化估算主入口（纯函数,refined 模式）。
 
     与 legacy 三点区别：
@@ -187,6 +203,8 @@ def estimate_nt_series_refined(
         for code, (s, px) in cur_map.items():
             if code in prev_map:
                 flows_by_code[code][d1] = (s - prev_map[code][0]) / 1e8 * px
+
+    low_coeff = interval_low_coeff(n_anchor_periods)
 
     # 2) 每 ETF 自身 p90（样本不足→None,该标的量级证据取中性 0.5）
     p90_by_code: dict[str, float | None] = {}
@@ -220,8 +238,10 @@ def estimate_nt_series_refined(
             nt_theta_daily.append(theta_active)
             nt_hits.append([{"code": "ALL", "flow": round(day_total, 1),
                              "score": 1.0, "theta": theta_active, "reason": "sell"}])
-            nt_low.append(round(nt_flow * THETA_INTERVAL_LOW, 1))
-            nt_high.append(round(nt_flow, 1))
+            # 卖出日 nt_flow<0：全归因更负为下界，60% 归因更接近 0 为上界，
+            # 必须排序保证 low <= high（卡片/推送按 low~high 顺序展示）。
+            nt_low.append(round(nt_flow, 1))
+            nt_high.append(round(nt_flow * low_coeff, 1))
         else:
             # 买入日：ETF 级多证据评分 + 连续 θ
             contrib = low = high = weighted_theta = hit_weight = 0.0
@@ -259,7 +279,7 @@ def estimate_nt_series_refined(
                 theta_eff = theta_active * (THETA_EVIDENCE_FLOOR
                                             + (1 - THETA_EVIDENCE_FLOOR) * score)
                 contrib += flow * theta_eff
-                low += flow * theta_active * THETA_INTERVAL_LOW
+                low += flow * theta_active * low_coeff
                 high += flow * theta_active * THETA_INTERVAL_HIGH
                 weighted_theta += theta_eff * flow
                 hit_weight += flow
@@ -309,7 +329,9 @@ def align_to_grid(nt_est: dict, grid_dates: list[str]) -> dict[str, list]:
             cum_a[i] = prev
         else:
             prev = v
-    out = {"daily": daily_a, "cum": cum_a, "total": total_a}
+    # P2-2: active 标志也需对齐到网格（原来直接透传差分日网格,长度与其余序列不一致）
+    active_a = [nt_by_date.get(d, (0.0, None, None, 0))[3] for d in grid_dates]
+    out = {"daily": daily_a, "cum": cum_a, "total": total_a, "active": active_a}
     if "low" in nt_est and "high" in nt_est:
         band = dict(zip(nt_est["dates"], zip(nt_est["low"], nt_est["high"])))
         out["low"] = [band.get(d, (0.0, 0.0))[0] for d in grid_dates]

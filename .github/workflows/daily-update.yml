@@ -49,12 +49,16 @@ jobs:
             # 推送翻转状态文件（丢失会导致飞书重复推送）
             git show origin/data-snapshot:last_signal_state.json > data/last_signal_state.json 2>/dev/null \
               || echo "::warning::快照无 last_signal_state.json,首推将视为初始状态"
+            # P1-4：读取上次成功部署的 site sha1,用于补偿"提交已推但部署失败"的漂移
+            git show origin/data-snapshot:deployed_site.sha1 > data/deployed_site.sha1 2>/dev/null \
+              || echo "::warning::快照无 deployed_site.sha1,首次部署后写入"
             echo "DB snapshot restored: $(du -h data/etf_ntm.db | cut -f1)"
           else
             echo "::warning::data-snapshot 分支不存在,首次运行将执行全量 bootstrap"
           fi
 
       - name: Run daily update (fetch + signals + report)
+        id: daily
         run: |
           if [ ! -s data/etf_ntm.db ]; then
             echo "::notice::执行全量 bootstrap (rebuild)..."
@@ -69,10 +73,16 @@ jobs:
           test -n "$latest" || { echo "::error::未找到报告文件"; exit 1; }
           cp "$latest" site/index.html
           echo "snapshot: $(basename "$latest")"
-          if git diff --quiet site/index.html; then
+          current_sha=$(sha1sum site/index.html | cut -d' ' -f1)
+          echo "$current_sha" > data/current_site.sha1
+          deployed_sha=$(cat data/deployed_site.sha1 2>/dev/null || true)
+          if git diff --quiet site/index.html && [ "$current_sha" = "$deployed_sha" ]; then
             echo "SITE_CHANGED=no" >> "$GITHUB_ENV"
-            echo "site 快照无变化,跳过部署与提交"
+            echo "site 快照无变化且已部署,跳过部署与提交"
           else
+            if git diff --quiet site/index.html; then
+              echo "::notice::site 内容与仓库一致但与已部署标记不符($deployed_sha != $current_sha),补偿重部署"
+            fi
             echo "SITE_CHANGED=yes" >> "$GITHUB_ENV"
           fi
 
@@ -128,10 +138,11 @@ jobs:
           exit 1
 
       - name: Deploy Pages (with retry)
+        id: deploy
         # deploy-pages 内部 getArtifactMetadata 偶发 5xx(列表 API 可见但 metadata 端点抖动),
         # 已 3 次导致 run 失败(45281498989/45311159365/45695243598)。改用 action 打点重试。
         if: env.SITE_CHANGED == 'yes'
-        uses: Wandalen/wretry.action@master
+        uses: Wandalen/wretry.action@e94c43bf2e865e7dbbd90b0c1061053f5888932a  # v3.8.0 钉 SHA,供应链固定
         with:
           action: actions/deploy-pages@v4
           attempt_limit: 4
@@ -140,9 +151,23 @@ jobs:
             token: ${{ github.token }}
 
       - name: Push DB snapshot
-        if: always()
+        # P1-3：仅在采集/报告成功时推快照,失败 run 不得把半成品 DB 写进 data-snapshot
+        if: ${{ steps.daily.outcome == 'success' }}
         run: |
           test -s data/etf_ntm.db || { echo "无 DB 可推,跳过"; exit 0; }
+          # WAL 尾部写入必须 checkpoint 到主库,否则快照丢失尾部事务
+          python - <<'PYEOF'
+          import sqlite3
+          con = sqlite3.connect('data/etf_ntm.db')
+          con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+          # 内容校验：份额表必须有数据且最新日期不为空
+          n = con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
+          d = con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
+          con.close()
+          if n == 0 or not d:
+              raise SystemExit('::error::DB 快照校验失败:份额数据为空或日期缺失')
+          print(f'DB 校验通过: {n} 行份额,最新 {d}')
+          PYEOF
           cd data
           git init -q
           git config user.name "github-actions[bot]"
@@ -151,6 +176,13 @@ jobs:
           git add etf_ntm.db
           # 推送翻转状态一并持久化（可能不存在:webhook 未配置时）
           test -f last_signal_state.json && git add last_signal_state.json || true
+          # P1-4：仅在本 run 实际完成部署后推进"已部署站点"标记;
+          # 若 SITE_CHANGED=no 走旧标记,不误标部署
+          # 只有部署步骤确实成功才推进标记;部署失败留旧标记,下次 run 补偿重部署
+          if [ "${{ steps.deploy.outcome }}" = "success" ]; then
+            cp ../data/current_site.sha1 deployed_site.sha1
+            git add deployed_site.sha1
+          fi
           # 无暂存变化(内容级)则跳过提交与推送,避免空 commit
           git diff --cached --quiet && { echo "DB 快照无变化,跳过推送"; exit 0; }
           git commit -q -m "db snapshot $(date -u +%F)"

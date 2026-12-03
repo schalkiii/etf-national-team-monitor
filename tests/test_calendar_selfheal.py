@@ -47,3 +47,29 @@ class TestDailyIncrementalCalendarSelfHeal:
             daily_incremental(con, days=5)
 
         assert rebuild_calls, "daily_incremental 必须调用 rebuild_calendar 自愈日历"
+
+
+class TestCalendarHistoryPreserved:
+    """P1-1 回归：daily 增量自愈不得删除历史日历（400 日热力图窗口依赖）。"""
+
+    def test_rebuild_calendar_keeps_old_dates(self):
+        import sys
+        sys.path.insert(0, "tests")
+        import conftest
+        from store.db import init_db
+        from fetch.calendar import rebuild_calendar
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        init_db(con)
+        conftest.seed(con)
+        # 种子窗口 2026-06 ~ 10,再模拟库内已有更早一年的日历
+        old_date = "2024-01-02"
+        con.execute("INSERT OR IGNORE INTO calendar VALUES (?,1)", (old_date,))
+        con.commit()
+        assert con.execute("SELECT COUNT(*) FROM calendar WHERE date=?", (old_date,)).fetchone()[0] == 1
+
+        rebuild_calendar(con, lookback_days=120)
+        assert con.execute("SELECT COUNT(*) FROM calendar WHERE date=?", (old_date,)).fetchone()[0] == 1, (
+            "rebuild_calendar 不应 DELETE 历史日历")
+        con.close()

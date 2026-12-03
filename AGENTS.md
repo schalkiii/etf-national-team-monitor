@@ -45,7 +45,7 @@ python -m pytest tests/ -q          # 121 用例（默认 python 3.13 即可,无
 
 ## 已知数据口径
 
-- 全部数据源为日频（份额/K线日度、两融 T+1、锚点季度）；调度=工作日 19:05 一次即可,
+- 全部数据源为日频（份额/K线日度、两融 T+1、锚点季度）；调度=周一~周六 19:15 一次（cron 15 11 * * 1-6，周六兜底沪市份额 T+1 披露）,
   盘中加跑无增益;晚披露靠 `daily_incremental` 近 5 自然日回补追赶
 - **日历自愈**：`daily_incremental` 每次 K 线拉新后自动 `rebuild_calendar`——
   calendar 停在旧日期会使 `trading_days` 返回空、沪市份额静默停采

@@ -31,17 +31,27 @@ def _save_state(state: dict) -> None:
 
 
 def _direction_signature(con: sqlite3.Connection) -> dict:
-    """当日各标的方向 + 核心层合计标签 → 推送状态指纹。"""
-    last = con.execute("SELECT date FROM calendar WHERE is_trading=1 ORDER BY date DESC LIMIT 1").fetchone()
-    if not last:
+    """最新「有信号日」各标方向 → 推送状态指纹（P1-2）。
+
+    不能用 calendar 最新交易日：份额 T+1 披露,当日 K 线已有但份额未出,
+    signals 为空 → dirs={} 会被误判成方向翻转并推送"空信号"。
+    改为取 signals 表最新日,与报告 _latest_data_date 同源;无信号直接返回 {},
+    由 push_daily 跳过推送。
+    """
+    last = con.execute("SELECT MAX(date) AS d FROM signals").fetchone()
+    if not last or not last["d"]:
         return {}
     rows = con.execute(
-        "SELECT code, direction, resonance FROM signals WHERE date=?", (last["date"],)
+        "SELECT code, direction, resonance FROM signals WHERE date=?", (last["d"],)
     ).fetchall()
-    return {"date": last["date"], "dirs": {r["code"]: [r["direction"], r["resonance"]] for r in rows}}
+    if not rows:  # 防御:MAX(date) 有值但无行,不应发生
+        return {}
+    return {"date": last["d"], "dirs": {r["code"]: [r["direction"], r["resonance"]] for r in rows}}
 
 
-def _build_message(con: sqlite3.Connection) -> str | None:
+def _build_message(con: sqlite3.Connection, nt_card: dict | None = None) -> str | None:
+    """nt_card 由 run_daily 从 CD 同源传入;None 时不再回退解析 HTML,
+    改为提示缺失,原因见 P2-3（正则解析静默降级不可观测）。"""
     sig = _direction_signature(con)
     if not sig:
         return None
@@ -58,39 +68,24 @@ def _build_message(con: sqlite3.Connection) -> str | None:
         lines.append(f"看空标的方向: {', '.join(shorts[:10])}")
     if not resonances and not longs and not shorts:
         lines.append("今日无共振/方向信号（中性）。")
-    # 国家队区间口径（refined）: 从报告 CD 取最近活跃日中枢与区间,避免与网页口径不一致
-    try:
-        import json as _json
-        from pathlib import Path as _Path
-        from core.config import REPORT_DIR as _RD
-        rp = sorted(_Path(_RD).glob("report_*.html"), key=lambda x: x.stat().st_mtime)
-        if rp:
-            import re as _re
-            html = rp[-1].read_text(encoding="utf-8")
-            m = _re.search(r"var CD = (\{.*?\});\nvar C", html, _re.S)
-            if m:
-                nt = _json.loads(m.group(1)).get("nt", {})
-                low, high = (nt.get("low") or []), (nt.get("high") or [])
-                eff, base = nt.get("theta_effective"), nt.get("theta")
-                last = nt.get("last_active")
-                if low and high and last:
-                    dates = nt.get("dates") or []
-                    idx = dates.index(last) if last in dates else -1
-                    mid = (nt.get("daily") or [0])[idx]
-                    lo, hi_ = low[idx], high[idx]
-                    if lo or hi_:
-                        lines.append(f"国家队（{last}）：中枢 {mid:+,.0f} 亿，"
-                                     f"区间 {lo:+,.0f}~{hi_:+,.0f} 亿"
-                                     + (f"，θ={eff:.2f}" if eff else ""))
-    except Exception:
-        pass  # 报告缺失/格式变化不影响主推送
+    # 国家队区间口径（refined）：直接用 run_daily 传入的同源 card（P0-2/P2-3）。
+    # 中枢/区间/θ/日期同一份对象,彻底消除网页与飞书两套口径、以及正则解析的静默失败。
+    if nt_card:
+        mid, lo, hi_ = nt_card.get("mid"), nt_card.get("low"), nt_card.get("high")
+        when, eff = nt_card.get("date"), nt_card.get("theta")
+        if mid is not None and lo is not None and hi_ is not None and (lo or hi_):
+            lines.append(f"国家队（{when}）：中枢 {mid:+,.0f} 亿，"
+                         f"区间 {lo:+,.0f}~{hi_:+,.0f} 亿"
+                         + (f"，θ={eff:.2f}" if eff else ""))
     lines.append("")
     lines.append("（份额变化仅证明大资金申赎；国家队为 ETF 级多证据估算区间，含非国家队资金，不构成投资建议）")
     return "\n".join(lines)
 
 
-def push_daily(con: sqlite3.Connection, force: bool = False) -> bool:
-    """推送主入口。方向翻转才推（PUSH_ON_FLIP_ONLY）,force 可强制。"""
+def push_daily(con: sqlite3.Connection, force: bool = False,
+               nt_card: dict | None = None) -> bool:
+    """推送主入口。方向翻转才推（PUSH_ON_FLIP_ONLY）,force 可强制。
+    nt_card 由 run_daily 同源传入,避免反向解析 HTML。"""
     webhook = os.environ.get(FEISHU_WEBHOOK_ENV, "").strip()
     if not webhook:
         print(f"[push] 未配置 {FEISHU_WEBHOOK_ENV} 环境变量,跳过推送（本地报告仍生成）")
@@ -103,7 +98,7 @@ def push_daily(con: sqlite3.Connection, force: bool = False) -> bool:
         if prev.get("dirs") == cur.get("dirs"):
             print("[push] 方向无变化,按状态机跳过")
             return True  # 无变化不算失败
-    msg = _build_message(con)
+    msg = _build_message(con, nt_card=nt_card)
     if not msg:
         return False
     payload = {"msg_type": "text", "content": {"text": msg}}

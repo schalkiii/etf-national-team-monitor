@@ -103,10 +103,13 @@ class TestEstimateThetaActive:
         assert theta == 1.0 and n == 1
 
     def test_clamp_lower_bound(self):
-        """均值 <0.5 截断到 0.5（clamp 下界守护,P6-2）。"""
+        """均值 <0.2 截断到 0.2（clamp 下界守护,P1-5:从 0.5 放宽,低占比标的不被抬高）。"""
         periods = {"p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 0.3}}
         theta, n = estimate_theta_active(periods)
-        assert theta == 0.5 and n == 1
+        assert theta == 0.3 and n == 1, "0.3 在 [0.2,1.0] 内,不应被抬高"
+        periods2 = {"p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 0.1}}
+        theta2, _ = estimate_theta_active(periods2)
+        assert theta2 == 0.2, "低于下界 0.2 才截断"
 
     def test_multi_period_mean(self):
         """多期均值：θ=0.6 与 0.8 → 0.7。"""

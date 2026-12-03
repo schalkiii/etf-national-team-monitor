@@ -74,13 +74,24 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
         theta_n = nt.get("theta_n_anchor_periods")
         theta_note = (f"锚点 θ={nt_theta}（{theta_n} 个建仓期）" if theta_n
                       else f"锚点 θ={nt_theta}（单期,样本待补）")
-    # refined 口径：当日连续因子 + 区间（中枢±区间,诚实表达含非国家队资金）
-    nt_eff = nt.get("theta_effective")
-    nt_low = (nt.get("low") or [None])[-1] if nt.get("low") else None
-    nt_high = (nt.get("high") or [None])[-1] if nt.get("high") else None
+    # refined 口径：从 nt.card 同源取连续因子+区间（中枢/区间/θ 同一天,P0-2）。
+    # 兼容旧报告 CD 无 card 的场景：回退到 last_active 索引,绝不再取最后一天。
+    nt_card = nt.get("card") or {}
+    nt_eff = nt_card.get("theta", nt.get("theta_effective"))
+    nt_low = nt_card.get("low")
+    nt_high = nt_card.get("high")
+    if nt_low is None or nt_high is None:
+        _last = nt.get("last_active")
+        _dates = nt.get("dates") or []
+        _i = _dates.index(_last) if _last in _dates else -1
+        nt_low = (nt.get("low") or [None])[_i] if nt.get("low") else None
+        nt_high = (nt.get("high") or [None])[_i] if nt.get("high") else None
+        nt_eff = ((nt.get("theta_daily") or [None])[_i] if nt.get("theta_daily")
+                  else nt.get("theta_effective"))
     nt_theta_note = ""
     if nt_eff is not None and nt_low is not None and nt_high is not None and (nt_card_val or 0) != 0:
-        nt_theta_note = (f" · 当日归因 θ={nt_eff:.2f} · 区间 {nt_low:+,.0f}~{nt_high:+,.0f} 亿")
+        _when = nt_card.get("label") or ("最近活跃日 " + nt_card["date"] if nt_card.get("date") else "当日")
+        nt_theta_note = (f" · {_when}归因 θ={nt_eff:.2f} · 区间 {nt_low:+,.0f}~{nt_high:+,.0f} 亿")
     nt_head = (f"国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val):.0f} 亿</b>"
                f"（窗口累计 {nt_cum_last:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
 

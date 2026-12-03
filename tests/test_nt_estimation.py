@@ -102,12 +102,12 @@ class TestThetaCalibration:
                 assert 0 < v["theta"] <= 1.5
 
     def test_cd_theta_in_range(self, con):
-        """CD.nt.theta ∈ [0.5, 1.0]（report 侧 clamp 区间）。"""
+        """CD.nt.theta ∈ [0.2, 1.0]（report 侧 clamp 区间,P1-5 下界放宽）。"""
         conn, tmp = con
         nt = _parse_cd(_render(conn, tmp))["nt"]
         if nt.get("theta") is None:
             pytest.skip("θ 未标定")
-        assert 0.5 <= nt["theta"] <= 1.0
+        assert 0.2 <= nt["theta"] <= 1.0
 
     def test_theta_note_mentions_anchor_count(self, con):
         """theta_n_anchor_periods 应存在且 ≥ 1（有有效锚点时）。"""

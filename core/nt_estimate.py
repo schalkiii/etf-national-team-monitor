@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """国家队每日净买入估算（纯函数,无 I/O）——report 与推送摘要共用的算法层。
 
+双模式：estimate_nt_series（legacy 全池聚合判定）+ estimate_nt_series_refined
+（ETF 级多证据判定 + 连续 θ + 区间口径）。report 默认走 refined。
+
 双口径设计（口径诚实原则,学 etf-tracker BLOCKED 纪律:不确定就不给数字）：
   ① 活跃日口径：当日核心宽基总净申购处于历史高分位(≥90分位)且处于护盘语境
      （指数回撤 or 强护盘）→ 判定国家队活跃,估算 = 总净申购 × θ_active
@@ -22,6 +25,24 @@ STRONG_PROTECT_DROP_PCT = -1.0   # 强护盘语境: 指数单日跌幅 ≤ -1%
 THETA_ACTIVE_CLAMP = (0.5, 1.0)  # θ_active 保守截断区间
 THETA_ACTIVE_MIN_DELTA_NT = 5.0  # 建仓期国家队增量 <5 亿份的锚点区间不参与均值
 THETA_ACTIVE_MAX_RAW = 1.5       # 原始 θ >1.5 的区间不参与均值(异常外推)
+
+# ----------------------------------------------------------------
+# 精细化参数（refined 模式：ETF 级多证据判定 + 连续 θ + 区间口径）
+# ----------------------------------------------------------------
+REFINED_MIN_DAYS = 60             # 单 ETF 自身历史样本 <60 日 → p90 不可估,该 ETF 不参与 refined
+REFINED_Q_FULL = 1.0              # flow / 自身 p90 ≥1 → 量级证据满分
+REFINED_DD_TRIGGER = -3.0         # 回撤语境触发（跟踪指数距 20 日高点 ≤-3%）
+REFINED_DD_FULL = -5.0            # 回撤证据满分（≤-5%）
+REFINED_VOL_TRIGGER = 1.0         # 超额量触发（当日成交额 / 20日均 >1）
+REFINED_VOL_FULL = 2.0            # 超额量证据满分（≥2x）
+REFINED_HIT_SCORE = 0.55          # 证据分命中阈值（量级 0.55 + 辅证据 ≥0）
+W_Q = 0.55                        # 量级证据权重（主证据）
+W_DD = 0.20                       # 回撤语境权重
+W_POS = 0.15                      # 收盘位置权重（尾盘拉升形态）
+W_VOL = 0.10                      # 超额量权重
+THETA_EVIDENCE_FLOOR = 0.45       # θ_eff = θ_active × (floor + (1-floor)×score)
+THETA_INTERVAL_LOW = 0.60         # 区间下限系数（× θ_active × flow）
+THETA_INTERVAL_HIGH = 1.00        # 区间上限系数（全归因上界）
 
 
 def estimate_theta_active(theta_by_period: dict[str, dict]) -> tuple[float, int]:
@@ -120,6 +141,157 @@ def estimate_nt_series(by_date: dict[str, dict[str, tuple[float, float]]],
     }
 
 
+def _drawdown_from_series(series: dict[str, float], date: str, window: int = 20) -> float | None:
+    """距过去 window 日（含当日）最高收的回撤%（负值）；无可比数据返回 None。"""
+    ds = sorted(d for d in series if d <= date and series[d])
+    if date not in series or not ds:
+        return None
+    end = ds.index(date)
+    win = ds[max(0, end - window + 1): end + 1]
+    hi = max(series[d] for d in win)
+    return (series[date] / hi - 1) * 100 if hi else None
+
+
+def estimate_nt_series_refined(
+        by_date: dict[str, dict[str, tuple[float, float]]],
+        idx_map: dict[str, float],
+        theta_active: float,
+        idx_by_code: dict[str, dict[str, float]] | None = None,
+        etf_features: dict[str, dict[str, dict]] | None = None) -> dict:
+    """精细化估算主入口（纯函数,refined 模式）。
+
+    与 legacy 三点区别：
+      ① 判定下沉 ETF 级：每只标的用自身历史 |净申购| p90 + 回撤语境 + 收盘位置
+         + 超额量多证据评分,score≥REFINED_HIT_SCORE 才计入——不再全池一把尺。
+      ② 归因连续化：θ_eff = θ_active × (floor + (1-floor)×score),证据越强越接近
+         全归因,弱证据日自动打折——不再是 0/1 开关。
+      ③ 输出区间：low/high = 中枢×(0.60/1.00),诚实表达"含非国家队资金"的不确定。
+
+    参数：
+      idx_by_code: {code: {date: 跟踪指数收盘}} —— 回撤语境;缺失退化用上证
+      etf_features: {code: {date: {"pos": 收盘位置0~1, "vol_ratio": 成交额/20日均}}}
+                    —— 形态与量能辅证据;缺失项取中性值(pos=0.5, vol_ratio=1.0)
+
+    返回：legacy 字段 + low/high/theta_daily/hits（逐日命中明细,可审计）。
+    """
+    idx_by_code = idx_by_code or {}
+    etf_features = etf_features or {}
+    sorted_dates = sorted(by_date)
+
+    # 1) 逐 ETF 逐日净申购（亿元）
+    codes = {c for day in by_date.values() for c in day}
+    flows_by_code: dict[str, dict[str, float]] = {c: {} for c in codes}
+    for i in range(1, len(sorted_dates)):
+        d0, d1 = sorted_dates[i - 1], sorted_dates[i]
+        prev_map, cur_map = by_date[d0], by_date[d1]
+        for code, (s, px) in cur_map.items():
+            if code in prev_map:
+                flows_by_code[code][d1] = (s - prev_map[code][0]) / 1e8 * px
+
+    # 2) 每 ETF 自身 p90（样本不足→None,该标的量级证据取中性 0.5）
+    p90_by_code: dict[str, float | None] = {}
+    for code, fmap in flows_by_code.items():
+        vals = [abs(v) for v in fmap.values()]
+        p90_by_code[code] = (_p90_threshold(vals)
+                             if len(vals) >= REFINED_MIN_DAYS else None)
+
+    date_series = sorted({d for fmap in flows_by_code.values() for d in fmap})
+    total_series = [sum(fmap.get(d1, 0.0) for fmap in flows_by_code.values())
+                    for d1 in date_series]
+    p90_global = _p90_threshold(total_series)
+
+    nt_daily, nt_cum, nt_total, nt_flags = [], [], [], []
+    nt_low, nt_high, nt_theta_daily, nt_hits = [], [], [], []
+    cum = 0.0
+    for di, d1 in enumerate(date_series):
+        idx_prev = sorted_dates[di] if di > 0 else None
+        prev_c = idx_map.get(idx_prev) if idx_prev else None
+        cur_c = idx_map.get(d1)
+        idx_chg = (cur_c / prev_c - 1) * 100 if (prev_c and cur_c) else None
+
+        day_total = total_series[di]
+        nt_total.append(round(day_total, 1))
+
+        # 卖出日：沿用 legacy 聚合判据（卖出方向精细化待锚点丰富后再做）
+        if (day_total < 0 and idx_chg is not None and idx_chg > 0
+                and p90_global is not None and abs(day_total) >= p90_global):
+            nt_flow = round(day_total * theta_active, 1)
+            nt_flags.append(1)
+            nt_theta_daily.append(theta_active)
+            nt_hits.append([{"code": "ALL", "flow": round(day_total, 1),
+                             "score": 1.0, "theta": theta_active, "reason": "sell"}])
+            nt_low.append(round(nt_flow * THETA_INTERVAL_LOW, 1))
+            nt_high.append(round(nt_flow, 1))
+        else:
+            # 买入日：ETF 级多证据评分 + 连续 θ
+            contrib = low = high = weighted_theta = hit_weight = 0.0
+            hits = []
+            for code in codes:
+                flow = flows_by_code[code].get(d1, 0.0)
+                if flow <= 0:
+                    continue
+                p90_i = p90_by_code.get(code)
+                q_evidence = min(1.0, flow / p90_i) if p90_i and p90_i > 0 else 0.5
+
+                dd = _drawdown_from_series(idx_by_code.get(code) or idx_map, d1)
+                dd_evidence = (min(1.0, abs(dd) / abs(REFINED_DD_FULL))
+                               if dd is not None and dd <= REFINED_DD_TRIGGER else 0.0)
+
+                feat = (etf_features.get(code) or {}).get(d1) or {}
+                pos = feat.get("pos", 0.5)
+                vol_ratio = feat.get("vol_ratio", 1.0)
+                vol_evidence = (min(1.0, (vol_ratio - REFINED_VOL_TRIGGER)
+                                    / (REFINED_VOL_FULL - REFINED_VOL_TRIGGER))
+                                if vol_ratio > REFINED_VOL_TRIGGER else 0.0)
+
+                # 上涨日语境约束：指数收红且无回撤语境、无尾盘拉升形态时,
+                # 大额申购更可能是牛市抢筹而非护盘 → 量级证据打折（防误标）。
+                # 真实护盘日（如 11-23 上证收红但中证500/1000 深跌）跟踪指数回撤
+                # 证据 >0,不触发打折,仍能被识别。
+                pos_evidence = min(1.0, max(0.0, pos))
+                if (idx_chg is not None and idx_chg > 0
+                        and dd_evidence == 0.0 and pos_evidence < 0.7):
+                    q_evidence *= 0.6
+                score = (W_Q * q_evidence + W_DD * dd_evidence
+                         + pos_evidence * W_POS + W_VOL * vol_evidence)
+                if score < REFINED_HIT_SCORE:
+                    continue
+                theta_eff = theta_active * (THETA_EVIDENCE_FLOOR
+                                            + (1 - THETA_EVIDENCE_FLOOR) * score)
+                contrib += flow * theta_eff
+                low += flow * theta_active * THETA_INTERVAL_LOW
+                high += flow * theta_active * THETA_INTERVAL_HIGH
+                weighted_theta += theta_eff * flow
+                hit_weight += flow
+                hits.append({"code": code, "flow": round(flow, 1),
+                             "score": round(score, 3), "theta": round(theta_eff, 3),
+                             "q": round(q_evidence, 3),
+                             "dd": round(dd, 2) if dd is not None else None,
+                             "pos": round(pos, 3), "vol": round(vol_ratio, 2)})
+            hits.sort(key=lambda h: -h["flow"])
+            nt_flow = round(contrib, 1)
+            nt_flags.append(1 if hits else 0)
+            nt_theta_daily.append(round(weighted_theta / hit_weight, 3) if hit_weight else 0.0)
+            nt_hits.append(hits)
+            nt_low.append(round(low, 1))
+            nt_high.append(round(high, 1))
+
+        nt_daily.append(nt_flow)
+        cum += nt_flow
+        nt_cum.append(round(cum, 1))
+
+    return {
+        "daily": nt_daily, "cum": nt_cum, "total": nt_total, "active": nt_flags,
+        "dates": date_series,
+        "low": nt_low, "high": nt_high,
+        "theta_daily": nt_theta_daily, "hits": nt_hits,
+        "n_active": sum(nt_flags),
+        "n_buy": sum(1 for v in nt_daily if v > 0),
+        "n_sell": sum(1 for v in nt_daily if v < 0),
+        "last_active": next((d for d, v in reversed(list(zip(date_series, nt_daily))) if v != 0), None),
+    }
+
+
 def align_to_grid(nt_est: dict, grid_dates: list[str]) -> dict[str, list]:
     """差分日网格 → 披露日网格对齐。
 
@@ -137,7 +309,12 @@ def align_to_grid(nt_est: dict, grid_dates: list[str]) -> dict[str, list]:
             cum_a[i] = prev
         else:
             prev = v
-    return {"daily": daily_a, "cum": cum_a, "total": total_a}
+    out = {"daily": daily_a, "cum": cum_a, "total": total_a}
+    if "low" in nt_est and "high" in nt_est:
+        band = dict(zip(nt_est["dates"], zip(nt_est["low"], nt_est["high"])))
+        out["low"] = [band.get(d, (0.0, 0.0))[0] for d in grid_dates]
+        out["high"] = [band.get(d, (0.0, 0.0))[1] for d in grid_dates]
+    return out
 
 
 def pick_card_value(daily: list, dates: list[str], last_active: str | None) -> tuple[float | None, str]:

@@ -32,7 +32,7 @@ cli.py   仅组装
 
 ```bash
 python cli.py rebuild && python cli.py report && python cli.py calibrate && python cli.py backtest && python cli.py events
-python -m pytest tests/ -q          # 98 用例（默认 python 3.13 即可,无需切环境）
+python -m pytest tests/ -q          # 121 用例（默认 python 3.13 即可,无需切环境）
 ```
 
 ## 信号表与热力图
@@ -61,8 +61,14 @@ python -m pytest tests/ -q          # 98 用例（默认 python 3.13 即可,无�
   `_margin_chg` 读取 `fin_balance_yi` 列（表缺失时优雅降级灰灯）
 - 空头封顶红线已代码实现：`signal_engine.apply_confidence_rules(direction=...)`，
   SHORT 置信度封顶「中」，封顶理由写入 reasons 链
-- 国家队估算算法在 `core/nt_estimate.py`（纯函数,可直接测试）；
-  report.py 只做取数与装配；HTML 模板在 `core/report_html.py`
+- 国家队估算算法在 `core/nt_estimate.py`（纯函数）：`estimate_nt_series`（legacy 全池判定）
+  + `estimate_nt_series_refined`（默认,ETF 级四证判定 + 连续 θ + 区间）。report.py 取数与装配；
+  HTML 模板在 `core/report_html.py`。refined 口径：逐 ETF 净申购达自身 p90（量级 0.55）+
+  跟踪指数回撤≥3%（0.20）+ 收盘位置（0.15）+ 超额量（0.10）打分≥0.55 才命中；
+  θ_eff=锚点θ×(0.45+0.55×证据分),区间=中枢×[0.60,1.00]。指数收红且无回撤/尾盘拉升时
+  量级证据×0.6 抑制牛市抢筹误标。阈值集中在 nt_estimate.py 头部,改口径必须同步图注/推送文案。
+- 已知数据限制：`etf_daily.amount` 全空,成交额用 volume×100×close 重建（与分钟接口对得上）；
+  `fund_etf_hist_min_em` 分钟接口可取值但短时多请求被限流,不纳入日常采集链。
 - 锚点录入：把新报告期数据写入 `core/anchor_data.py` 的 ANCHORS 后跑
   `python cli.py rebuild`，`seed_anchors` 幂等 upsert 生效；或手工
   `calibration.upsert_anchor`

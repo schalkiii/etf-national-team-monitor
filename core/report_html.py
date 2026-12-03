@@ -69,12 +69,18 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
     # (口径函数在 core/nt_estimate.pick_card_value,测试直接断言)
     nt_card_val, nt_card_label = pick_card_value(nt.get("daily", []), nt.get("dates", []), nt.get("last_active"))
     nt_last_active_date = nt.get("last_active")
-    theta_note = (f"θ={nt_theta}（核心宽基锚点均值）" if nt_theta is not None else "θ 未标定（无有效锚点）")
+    theta_note = (f"锚点 θ={nt_theta}" if nt_theta is not None else "θ 未标定（无有效锚点）")
     if nt_theta is not None:
-        # 诚实披露 θ 样本量: 锚点区间极少时不能自称"均值"
         theta_n = nt.get("theta_n_anchor_periods")
-        theta_note = (f"θ={nt_theta}（{theta_n} 个建仓期锚点均值）" if theta_n
-                      else f"θ={nt_theta}（单一建仓期锚点,样本待补）")
+        theta_note = (f"锚点 θ={nt_theta}（{theta_n} 个建仓期）" if theta_n
+                      else f"锚点 θ={nt_theta}（单期,样本待补）")
+    # refined 口径：当日连续因子 + 区间（中枢±区间,诚实表达含非国家队资金）
+    nt_eff = nt.get("theta_effective")
+    nt_low = (nt.get("low") or [None])[-1] if nt.get("low") else None
+    nt_high = (nt.get("high") or [None])[-1] if nt.get("high") else None
+    nt_theta_note = ""
+    if nt_eff is not None and nt_low is not None and nt_high is not None and (nt_card_val or 0) != 0:
+        nt_theta_note = (f" · 当日归因 θ={nt_eff:.2f} · 区间 {nt_low:+,.0f}~{nt_high:+,.0f} 亿")
     nt_head = (f"国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val):.0f} 亿</b>"
                f"（窗口累计 {nt_cum_last:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
 
@@ -376,7 +382,7 @@ tr:hover td {{ background: var(--paper-2); }}
     <div class="gauge">
       <div class="label">国家队估算净买入（活跃日口径）</div>
       <div class="value">{('+' + f"{nt_card_val:,.0f}") if (nt_card_val or 0) >= 0 else f"{nt_card_val:,.0f}"}<span style="font-size:14px;color:var(--ink-3)"> 亿</span></div>
-      <div class="sub">{theta_note} · 累计 {nt_cum_last:+,.0f} 亿 · {nt_card_label}</div>
+      <div class="sub">{theta_note}{nt_theta_note} · 累计 {nt_cum_last:+,.0f} 亿 · {nt_card_label}</div>
     </div>
     <div class="gauge">
       <div class="label">上证指数距年线</div>
@@ -414,9 +420,9 @@ tr:hover td {{ background: var(--paper-2); }}
     <span class="range-btn" data-range="250" onclick="setRange(this)">近1年</span>
     <span class="range-btn active" data-range="120" onclick="setRange(this)">近半年</span>
   </div>
-  <p style="font-size:14px; margin:8px 0 10px;">最近活跃日（{nt_last_active_date or '—'}）国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>（{nt_days_total} 个交易日中 {nt_n_active} 天标记为国家队活跃，窗口累计 {nt_cum_last:+,.0f} 亿）。</p>
+  <p style="font-size:14px; margin:8px 0 10px;">最近活跃日（{nt_last_active_date or '—'}）国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>（{nt_days_total} 个交易日中 {nt_n_active} 天标记为国家队活跃，窗口累计 {nt_cum_last:+,.0f} 亿）。判定已下沉到 ETF 级：逐标的用自身历史申赎分位 + 回撤语境 + 收盘位置 + 超额量打分，命中才计入；归因 θ 按证据强度连续折算，<b>不是活跃日全归因</b>。</p>
   <div id="mainChart" class="chart"></div>
-  <p class="footnote">上图：左轴为八只核心宽基<b>合计份额</b>（亿份，交易所登记值，<b>全市场所有持有人合计，非国家队持仓</b>）；右1轴为上证指数；右2轴（紫色）为<b>国家队累计估算</b>（活跃日估算的逐日累加，<b>可升可降</b>，不代表当前持仓市值）。绿色底带为历史「机会共振」日；<b>紫色竖虚线为官宣/护盘事件</b>（如 2026-07-20 汇金/国新/诚通官宣增持、07-13 急跌保卫战、07-16 科创杀跌日，悬停可看日期）。下图柱：当日净申购——<b>红柱为国家队估算买入、绿柱为估算卖出</b>（卖出=总净赎回达历史 90 分位的「疑似撤退日」，同样 ×θ 折算）；<b>灰柱为全市场总净申购（未归因对照）</b>，与红绿柱同轴同单位，可直接比量级——两者的差额即被归因规则剔除的部分。份额在指数下行段阶梯式跳增，是一级市场大额申购的直接足迹。估算口径：当日核心宽基总净申购 × θ（θ 由季报前十大持有人锚点标定，建仓期均值 {nt_theta}）。仅当 |总净申购| 位于历史 90 分位以上、或指数单日跌幅超过 1% 且出现净申购时，才标记为「国家队活跃日」并折算；其余交易日计为零，不冒充。</p>
+  <p class="footnote">上图：左轴为八只核心宽基<b>合计份额</b>（亿份，交易所登记值，<b>全市场所有持有人合计，非国家队持仓</b>）；右1轴为上证指数；右2轴（紫色）为<b>国家队累计估算</b>（活跃日估算的逐日累加，<b>可升可降</b>，不代表当前持仓市值）。绿色底带为历史「机会共振」日；<b>紫色竖虚线为官宣/护盘事件</b>（如 2026-07-20 汇金/国新/诚通官宣增持、07-13 急跌保卫战、07-16 科创杀跌日，悬停可看日期）。下图柱：当日净申购——<b>红柱为国家队估算买入、绿柱为估算卖出</b>（卖出=总净赎回达历史 90 分位的「疑似撤退日」，同样 ×θ 折算）；<b>灰柱为全市场总净申购（未归因对照）</b>，与红绿柱同轴同单位，可直接比量级——两者的差额即被归因规则剔除的部分。份额在指数下行段阶梯式跳增，是一级市场大额申购的直接足迹。估算口径（refined）：逐 ETF 判断——净申购达自身历史 90 分位（量级）+ 跟踪指数距 20 日高点回撤 ≥3%（语境）+ 收盘位置与超额量（形态/量能）多证据评分 ≥0.55 才命中；命中标的的净申购 × θ_eff 累加，θ_eff = 锚点 θ × (0.45 + 0.55 × 证据分)，证据越弱折扣越大。区间（保守 60% ~ 全归因 100%）诚实表达"含非国家队资金"的不确定——三个口径（净申购/超额成交/净主动买入）在券商研报中本就差近一倍，故只给区间不给精确数。其余交易日计零，不冒充。</p>
 </section>
 
 <section id="g-landing">
@@ -551,7 +557,7 @@ tr:hover td {{ background: var(--paper-2); }}
         <tr><td>市场热度</td><td>两市成交额（沪+深）60 日滚动分位</td><td class="dn">分位 ≥80%（过热）</td><td class="up">分位 ≤20%（冷清）</td></tr>
         <tr><td>融资杠杆</td><td>沪市融资余额 5 日变化率（单边口径）</td><td class="dn">≥+1%（快速加杠杆）</td><td class="up">≤−1%（快速去杠杆）</td></tr>
         <tr><td>共振判定</td><td colspan="3">同色灯 ≥3 盏 → 危险共振（红）/ 机会共振（绿），否则中性。灰灯 = 中性区间或数据缺失。</td></tr>
-        <tr><td>国家队活跃日</td><td colspan="3">当日核心宽基总净申购 ≥ 历史 90 分位，或指数跌 &gt;1% 且净申购为正 → 估算 = 总净申购 × θ；其余日记 0，不冒充。</td></tr>
+        <tr><td>国家队活跃日</td><td colspan="3">ETF 级四证打分（量级/回撤/位置/量能）≥0.55 → 命中标的净申购 × θ_eff（θ_eff=锚点θ×(0.45+0.55×证据分)）累加；指数收红且无回撤、无尾盘拉升形态时量级证据×0.6 抑制牛市抢筹误标。给 60%~100% 区间,其余日记 0。</td></tr>
         <tr><td>份额折算清洗</td><td colspan="3">份额单日跳变 &gt;15% 进入候选：资产守恒（(1+Δ份额)×(1+Δ价) ≈ 折算比）且复权价连续 → 判折算，差分作废；次日反向大幅回归 → 判披露噪声，差分作废。原始披露值永不修改。</td></tr>
       </tbody>
     </table>

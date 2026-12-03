@@ -302,6 +302,11 @@ class TestCardSameSource:
             if card.get("mid"):
                 assert f"区间 {card['low']:+,.0f}~{card['high']:+,.0f} 亿" in html, (
                     "HTML 区间文案必须来自 card 同源口径")
+                # 图注日期/标签必须与 card 同源（不能固定写"最近活跃日"）
+                assert card.get("label", "") in html, "图注卡片标签必须来自 card"
+                if card.get("label") == "当日":
+                    assert "最近活跃日（" not in html, (
+                        "当日活跃时图注不应写'最近活跃日'（P0-2 残留）")
         con.close()
 
 

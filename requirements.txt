@@ -2,6 +2,6 @@
 # N-21(2026-12-04 审计)：pandas 必须显式钉——fetch/sources.py 与 margin.py 的列校验、
 # zfill、iterrows() 直接依赖其 dtype 语义,dtype 漂移会让份额静默丢弃。
 akshare==1.20.70
-pandas==3.1.1
+pandas==3.1.2
 # scripts/snapshot_charts*.py 必需（原缺失,干净环境跑截图会 ModuleNotFoundError）
-Pillow==12.3.0
+Pillow==13.0.0

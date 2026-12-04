@@ -8,7 +8,24 @@ on:
 permissions:
   contents: read
 
+# N-16(2026-12-04 审计)：同一 commit 的 push+PR 双触发只跑一次,dependabot
+# 批量 PR 时不并发消耗 runner。
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # N-16：actionlint 门禁——N-1（wretry 内嵌浮动 tag）本可被它拦下。
+  lint-workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Run actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -20,6 +37,6 @@ jobs:
       - name: Install dependencies
         # R11(2026-12-03 审计)：原只装 pytest,依赖 API 变化在 CI 零防线
         # （akshare 当前走延迟导入才侥幸通过）。
-        run: python -m pip install --quiet -r requirements.txt pytest
+        run: python -m pip install --quiet -r requirements.txt -r requirements-dev.txt
       - name: Run pytest
         run: python -m pytest tests/ -q

@@ -1,4 +1,7 @@
-# 运行时依赖（本地与 CI 共用）。pandas 由 akshare 传递依赖带入。
-# R11(2026-12-03 审计)：钉精确版本,避免上游发版静默改变生产数据口径。
-# 1.20.70 于 2026-12-04 隔离环境实测通过（sse/szse/margin 三接口列名与行数一致）;升级需重跑回归 + 数据源实测。
+# 运行时依赖（本地与 CI 共用）。
+# N-21(2026-12-04 审计)：pandas 必须显式钉——fetch/sources.py 与 margin.py 的列校验、
+# zfill、iterrows() 直接依赖其 dtype 语义,dtype 漂移会让份额静默丢弃。
 akshare==1.20.70
+pandas==3.1.1
+# scripts/snapshot_charts*.py 必需（原缺失,干净环境跑截图会 ModuleNotFoundError）
+Pillow==12.3.0

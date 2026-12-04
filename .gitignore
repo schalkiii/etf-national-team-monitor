@@ -14,3 +14,15 @@ site/*
 push_err.txt
 push_out.txt
 sysgit_out.txt
+
+# N-22(2026-12-04 审计)：ETF_NTM_HOME 在 CI 中指向仓库内 data/,
+# 其中含 MB 级报告、飞书状态、.git/config（token 落盘风险）。
+data/
+reports/
+*.sha1
+last_signal_state.json
+.venv/
+venv/
+.env
+.ruff_cache/
+.mypy_cache/

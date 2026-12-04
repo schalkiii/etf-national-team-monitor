@@ -45,9 +45,18 @@ class TestDailyJobExitCode:
     def test_all_sources_failed_returns_true(self):
         assert _should_fail_fetch({"klines": 0, "share_rows": 0, "margin_rows": 0}) is True
 
-    def test_shares_only_empty_still_returns_false(self):
-        """份额单点失败（K线正常）不再阻断部署——本次修复的核心语义。"""
-        assert _should_fail_fetch({"klines": 28, "share_rows": 0, "margin_rows": 0}) is False
+    def test_shares_empty_blocks(self):
+        """N-11(2026-12-04 审计)口径变更：份额是唯一信号源,全灭必须阻断。
+
+        v2.25 的旧语义是「三源全灭才 fail」（份额空 + K线正常 → 继续部署）,
+        但份额变化是本项目唯一信号源,份额全灭时 combined_core_description 与
+        nt_estimate 全部基于陈旧数据,继续推送会外发失真信号。
+        """
+        assert _should_fail_fetch({"klines": 28, "share_rows": 0, "margin_rows": 0}) is True
+
+    def test_klines_empty_blocks(self):
+        """无行情同样阻断（无 K 线则无法计算涨跌与灯位）。"""
+        assert _should_fail_fetch({"klines": 0, "share_rows": 65, "margin_rows": 22}) is True
 
     def test_margin_only_empty_still_returns_false(self):
         assert _should_fail_fetch({"klines": 28, "share_rows": 65, "margin_rows": 0}) is False

@@ -63,7 +63,11 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
     nt_days_total = len(nt.get("daily", []))
     nt_n_active = nt.get("n_active") or 0
     nt_theta = nt.get("theta")
+    # M5(2026-12-04 审计)：明确窗口语义——cum 是「全历史」累计（自 2020-01 起）,
+    # 而图1 默认 dataZoom 只显示近半年,文案不得让读者误以为累计值是近半年量。
     nt_cum_last = nt["cum"][-1] if nt.get("cum") else None
+    nt_span = (f"{nt['dates'][0]}~{nt['dates'][-1]}"
+               if nt.get("dates") and len(nt["dates"]) >= 2 else "—")
     # R5(2026-12-03 审计)：卡片值只从 cd["nt"]["card"] 单一来源取,
     # 不再二次调用 pick_card_value（原实现中枢重算、区间取 card,存在两条来源路径）。
     nt_card = nt.get("card") or {}
@@ -71,10 +75,13 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
     nt_card_label = nt_card.get("label") or "最近活跃日"
     nt_last_active_date = nt.get("last_active")
     theta_note = (f"锚点 θ={nt_theta}" if nt_theta is not None else "θ 未标定（无有效锚点）")
-    if nt_theta is not None:
-        theta_n = nt.get("theta_n_anchor_periods")
-        theta_note = (f"锚点 θ={nt_theta}（{theta_n} 个建仓期）" if theta_n
-                      else f"锚点 θ={nt_theta}（单期,样本待补）")
+    # M3(2026-12-04 审计)：0 期必须显示「未标定」——原 `if theta_n` 把 0 当假值,
+    # 把兜底全归因值 1.0 包装成「单期,样本待补」,把未标定伪装成已标定。
+    theta_n = nt.get("theta_n_anchor_periods")
+    if theta_n and theta_n > 0:
+        theta_note = f"锚点 θ={nt_theta}（{theta_n} 个建仓期）"
+    else:
+        theta_note = "θ 未标定（无有效锚点,按全归因上界 1.0 计,区间下限取最宽档）"
     # refined 口径：中枢/区间/θ/日期全部来自同一 card（P0-2/R5 单一来源）。
     # 旧报告 CD 无 card 时整条区间降级为 None（不再跨源混用 last_active 的区间 + 全局 θ）。
     nt_eff = nt_card.get("theta")
@@ -87,7 +94,7 @@ def _write_html(con, date, signals, combined, cd, out_dir=None) -> Path:
     # R8(2026-12-03 审计)：空库/全 BLOCKED 时 cum/card 为 None,format(None,',.0f') 会抛 TypeError。
     nt_cum_safe = nt_cum_last or 0.0
     nt_head = (f"国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>"
-               f"（窗口累计 {nt_cum_safe:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
+               f"（全历史 {nt_span} 累计 {nt_cum_safe:+,.0f} 亿）") if nt_card_val is not None else "国家队估算数据不足"
 
     # ---- 五灯共振横幅（P3）----
     ls = cd.get("lights_summary", {})
@@ -382,12 +389,12 @@ tr:hover td {{ background: var(--paper-2); }}
     <div class="gauge">
       <div class="label">核心八宽基份额合计</div>
       <div class="value">{combined.get('total_yi') or '—'}<span style="font-size:14px;color:var(--ink-3)"> 亿份</span></div>
-      <div class="sub">5 日 {chg5d:+.2f}% · {label}</div>
+      <div class="sub">5 日 {f'{chg5d:+.2f}%' if chg5d is not None else '—'} · {label}</div>
     </div>
     <div class="gauge">
       <div class="label">国家队估算净买入（活跃日口径）</div>
       <div class="value">{('+' + f"{nt_card_val or 0:,.0f}") if (nt_card_val or 0) >= 0 else f"{nt_card_val or 0:,.0f}"}<span style="font-size:14px;color:var(--ink-3)"> 亿</span></div>
-      <div class="sub">{theta_note}{nt_theta_note} · 累计 {nt_cum_safe:+,.0f} 亿 · {nt_card_label}</div>
+      <div class="sub">{theta_note}{nt_theta_note} · 全历史累计 {nt_cum_safe:+,.0f} 亿 · {nt_card_label}</div>
     </div>
     <div class="gauge">
       <div class="label">上证指数距年线</div>
@@ -425,7 +432,7 @@ tr:hover td {{ background: var(--paper-2); }}
     <span class="range-btn" data-range="250" onclick="setRange(this)">近1年</span>
     <span class="range-btn active" data-range="120" onclick="setRange(this)">近半年</span>
   </div>
-  <p style="font-size:14px; margin:8px 0 10px;">{nt_card.get('label') or '最近活跃日'}（{nt_card.get('date') or nt_last_active_date or '—'}）国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>（{nt_days_total} 个交易日中 {nt_n_active} 天标记为国家队活跃，窗口累计 {nt_cum_last:+,.0f} 亿）。判定已下沉到 ETF 级：逐标的用自身历史申赎分位 + 回撤语境 + 收盘位置 + 超额量打分，命中才计入；归因 θ 按证据强度连续折算，<b>不是活跃日全归因</b>。</p>
+  <p style="font-size:14px; margin:8px 0 10px;">{nt_card.get('label') or '最近活跃日'}（{nt_card.get('date') or nt_last_active_date or '—'}）国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>（{nt_days_total} 个交易日中 {nt_n_active} 天标记为国家队活跃，窗口累计 {nt_cum_safe:+,.0f} 亿）。判定已下沉到 ETF 级：逐标的用自身历史申赎分位 + 回撤语境 + 收盘位置 + 超额量打分，命中才计入；归因 θ 按证据强度连续折算，<b>不是活跃日全归因</b>。</p>
   <div id="mainChart" class="chart"></div>
   <p class="footnote">上图：左轴为八只核心宽基<b>合计份额</b>（亿份，交易所登记值，<b>全市场所有持有人合计，非国家队持仓</b>）；右1轴为上证指数；右2轴（紫色）为<b>国家队累计估算</b>（活跃日估算的逐日累加，<b>可升可降</b>，不代表当前持仓市值）。绿色底带为历史「机会共振」日；<b>紫色竖虚线为官宣/护盘事件</b>（如 2026-07-20 汇金/国新/诚通官宣增持、07-13 急跌保卫战、07-16 科创杀跌日，悬停可看日期）。下图柱：当日净申购——<b>红柱为国家队估算买入、绿柱为估算卖出</b>（卖出=总净赎回达历史 90 分位的「疑似撤退日」，同样 ×θ 折算）；<b>灰柱为全市场总净申购（未归因对照）</b>，与红绿柱同轴同单位，可直接比量级——两者的差额即被归因规则剔除的部分。份额在指数下行段阶梯式跳增，是一级市场大额申购的直接足迹。估算口径（refined）：逐 ETF 判断——净申购达自身历史 90 分位（量级）+ 跟踪指数距 20 日高点回撤 ≥3%（语境）+ 收盘位置与超额量（形态/量能）多证据评分 ≥0.55 才命中；命中标的的净申购 × θ_eff 累加，θ_eff = 锚点 θ × (0.45 + 0.55 × 证据分)，证据越弱折扣越大。区间（下限随锚点样本自适应：1 期 40%、2 期 50%、≥3 期 60% ~ 全归因 100%）诚实表达"含非国家队资金"的不确定——三个口径（净申购/超额成交/净主动买入）在券商研报中本就差近一倍，故只给区间不给精确数。其余交易日计零，不冒充。</p>
 </section>

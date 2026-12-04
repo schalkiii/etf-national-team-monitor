@@ -13,8 +13,8 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from core.config import ETF_POOL, INDEX_CODES, SHARE_LOOKBACK_DAYS, KLINE_LOOKBACK_DAYS
-from fetch.calendar import daterange, rebuild_calendar, trading_days
-from fetch.sources import sse_shares, szse_shares, tencent_kline
+from fetch.calendar import rebuild_calendar, trading_days
+from fetch.sources import sse_shares, szse_shares
 # R6(2026-12-03 审计)：写库集中到 store 层,fetch 只做请求与解析。
 from store.db import log_fetch, upsert_index_kline, upsert_etf_kline, upsert_shares
 
@@ -118,8 +118,11 @@ def daily_incremental(con: sqlite3.Connection, days: int = 5) -> dict:
     返回空、沪市份额静默停采（2026-11-17 实测踩坑）。"""
     end_d = datetime.now().date()
     start_d = end_d - timedelta(days=days + 3)
-    # K 线增量（腾讯接口直接覆盖式写入）
-    n = backfill_klines(con)
+    # N-8(2026-12-04 审计)：K 线必须是真增量——原 `backfill_klines(con)` 未传 start,
+    # 走默认 "2020-01-01",每日对 29 个标的按 620 天窗口全量重拉(约 116 次 HTTP),
+    # 与「增量」语义不符且加剧限流风险。改用 KLINE_LOOKBACK_DAYS 作为回填深度。
+    kline_start = (end_d - timedelta(days=KLINE_LOOKBACK_DAYS)).isoformat()
+    n = backfill_klines(con, start=kline_start)
     # 日历自愈：以库内最新指数日线补齐 calendar 到当下
     from fetch.calendar import rebuild_calendar
     rebuild_calendar(con, lookback_days=120)
@@ -144,8 +147,11 @@ def daily_incremental(con: sqlite3.Connection, days: int = 5) -> dict:
     # 融资余额增量（近10天）
     from fetch.margin import backfill_margin
     n_margin = backfill_margin(con, months=1)
-    log_fetch(con, "akshare", "daily_incremental", rows > 0, rows)
     # 折算/噪声清洗（幂等,新增披露日的 Δshares 标记随之刷新）
     from core.splits import repair_existing
     repair_stats = repair_existing(con, dry_run=False)
+    # N-10(2026-12-04 审计)：「成功」日志必须最后写——原实现先 log_fetch(ok=1)
+    # 再 repair_existing,若后者抛异常则留下假成功记录且 invalid_delta 未刷新
+    # （读侧会用旧标记过滤新数据）。统一在全部步骤完成后记录并提交。
+    log_fetch(con, "akshare", "daily_incremental", rows > 0, rows, commit=True)
     return {"klines": n, "share_rows": rows, "margin_rows": n_margin, "repair": repair_stats}

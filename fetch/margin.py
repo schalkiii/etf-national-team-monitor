@@ -5,16 +5,13 @@ from __future__ import annotations
 
 import sqlite3
 
-from fetch.sources import _retry_call, _warn
+from fetch.sources import _retry_call, _warn, norm_date
 from store.db import log_fetch
 
 
-def _norm_date(d: str) -> str:
-    """akshare 日期可能是 YYYYMMDD 或 YYYY-MM-DD,统一为 YYYY-MM-DD。"""
-    d = str(d)[:10]
-    if len(d) == 8 and d.isdigit():
-        return f"{d[:4]}-{d[4:6]}-{d[6:]}"
-    return d
+def _norm_date(d) -> str | None:
+    """N-7：统一走 sources.norm_date（单一真相,保留旧名供既有调用方兼容）。"""
+    return norm_date(d)
 
 
 def fetch_margin_sse(start: str, end: str) -> list[dict]:
@@ -22,13 +19,20 @@ def fetch_margin_sse(start: str, end: str) -> list[dict]:
     df = _retry_call(
         lambda s, e: __import__("akshare").stock_margin_sse(start_date=s, end_date=e), start, end
     )
-    if df is None or df.empty or "融资余额" not in df.columns:
-        if df is not None and df.empty:
-            _warn(f"fetch_margin_sse({start}-{end}) 返回空 DataFrame")
+    # N-6(2026-12-04 审计)：列校验必须覆盖 row[...] 直接访问的列。
+    # 原实现只校验「融资余额」,row["信用交易日期"] 抛 KeyError 会冒泡到
+    # backfill_margin → daily_incremental → daily_job,整条日更链崩溃。
+    required = {"信用交易日期", "融资余额"}
+    if df is None or df.empty or not required.issubset(df.columns):
+        if df is not None:
+            _warn(f"fetch_margin_sse({start}-{end}) 列缺失或为空: "
+                  f"{list(df.columns)[:8] if not df.empty else 'empty'}")
         return []
     rows = []
     for _, row in df.iterrows():
-        date = _norm_date(row["信用交易日期"])
+        date = norm_date(row["信用交易日期"])
+        if not date:
+            continue
         try:
             fin = float(row.get("融资余额"))
         except (TypeError, ValueError):

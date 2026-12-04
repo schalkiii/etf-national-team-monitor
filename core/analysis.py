@@ -11,6 +11,7 @@ import sqlite3
 from core.config import (
     COMBINED_5D_ELEVATED, COMBINED_5D_LARGE, COMBINED_5D_REDEEM,
     CORE_CODES, ETF_POOL,
+    DIRECTION_PROTECT_DROP_PCT, CONF_HIGH_LIGHT_COUNT, MAX_SHARE_GAP_DAYS,
 )
 from core.models import Direction, LightColor, LightEvidence, Signal
 from core.signal_engine import (
@@ -106,7 +107,7 @@ def compute_signals_for_date(con: sqlite3.Connection, date: str) -> list[Signal]
             # 前一有效点距当日 >10 天（跨无效区）→ Δshares 不可信,弃用不冒充
             gap_days = (_date.fromisoformat(share_rows[-1]["date"])
                         - _date.fromisoformat(share_rows[-2]["date"])).days
-            if gap_days <= 10:
+            if gap_days <= MAX_SHARE_GAP_DAYS:
                 prev_s = share_rows[-2]["shares"]
                 cur_s = share_rows[-1]["shares"]
                 delta_shares_yi = (cur_s - prev_s) / 1e8
@@ -118,7 +119,7 @@ def compute_signals_for_date(con: sqlite3.Connection, date: str) -> list[Signal]
             if a["shares"] and b["shares"]:
                 # 相邻两有效点日历间隔 >10 天（跨无效区/长期缺披露）→ 差分不可信,不入历史
                 gap_days = (_date.fromisoformat(b["date"]) - _date.fromisoformat(a["date"])).days
-                if gap_days > 10:
+                if gap_days > MAX_SHARE_GAP_DAYS:
                     continue
                 d = (b["shares"] - a["shares"]) / 1e8
                 v = d * (b["close"] if b["close"] else 0.0)
@@ -141,12 +142,14 @@ def compute_signals_for_date(con: sqlite3.Connection, date: str) -> list[Signal]
 
         direction = Direction.NEUTRAL
         if net_flow_yi is not None and delta_shares_yi is not None:
-            if delta_shares_yi > 0 and (green >= 2 or (idx_chg is not None and idx_chg <= -1.0)):
+            if delta_shares_yi > 0 and (green >= 2 or (idx_chg is not None
+                                                       and idx_chg <= DIRECTION_PROTECT_DROP_PCT)):
                 direction = Direction.LONG
             elif delta_shares_yi < 0 and red >= 2:
                 direction = Direction.SHORT
 
-        base = "高" if max(green, red) >= 4 else ("中" if resonance != "中性" else "低")
+        base = ("高" if max(green, red) >= CONF_HIGH_LIGHT_COUNT
+                else ("中" if resonance != "中性" else "低"))
         reasons = []
         conf = apply_confidence_rules(base, net_flow_yi, lights, reasons, direction=direction)
 
@@ -213,15 +216,39 @@ def persist_signals(con: sqlite3.Connection, signals: list[Signal]) -> None:
 
 
 def combined_core_description(con: sqlite3.Connection, date: str) -> dict:
-    """核心层合计份额 5 日变化（quantdata.uk 式描述标签）。"""
+    """核心层合计份额 5 日变化（quantdata.uk 式描述标签）。
+
+    H3(2026-12-04 审计)：头条数字必须剔除折算/噪声口径跳变。
+    只过滤 invalid_delta 行不够——剔除该日后窗口首尾仍跨越折算点,变化率照样被
+    机械放大（实测剔除后仍为 +100%）。正确做法是**剔除窗口内含 invalid_delta 的
+    标的**,只用口径连续的标的计算;全部标的受影响时返回「数据不足」而非虚高标签。
+    """
+    has_invalid = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='invalid_delta'"
+    ).fetchone()
+    codes = list(CORE_CODES)
+    if has_invalid:
+        win = [r["date"] for r in con.execute(
+            "SELECT DISTINCT date FROM etf_daily WHERE shares IS NOT NULL AND date<=? "
+            "ORDER BY date DESC LIMIT 6", (date,)).fetchall()]
+        if win:
+            ph = ",".join("?" * len(win))
+            bad = {r["code"] for r in con.execute(
+                f"SELECT DISTINCT code FROM invalid_delta WHERE date IN ({ph})",
+                tuple(win)).fetchall()}
+            codes = [c for c in codes if c not in bad]
+    if not codes:
+        return {"label": "数据不足", "chg5d": None, "total_yi": None, "codes_used": 0}
     rows = con.execute(
         """SELECT date, SUM(shares) total FROM etf_daily
            WHERE code IN (%s) AND shares IS NOT NULL AND date<=?
-           GROUP BY date ORDER BY date DESC LIMIT 6""" % ",".join("?" * len(CORE_CODES)),
-        (*CORE_CODES, date),
+           GROUP BY date ORDER BY date DESC LIMIT 6"""
+        % ",".join("?" * len(codes)),
+        (*codes, date),
     ).fetchall()
     if len(rows) < 6:
-        return {"label": "数据不足", "chg5d": None}
+        return {"label": "数据不足", "chg5d": None, "total_yi": None,
+                "codes_used": len(codes)}
     rows = list(reversed(rows))
     chg = (rows[-1]["total"] / rows[0]["total"] - 1.0) * 100.0 if rows[0]["total"] else None
     label = "数据不足"
@@ -235,4 +262,5 @@ def combined_core_description(con: sqlite3.Connection, date: str) -> dict:
         else:
             label = "正常区间"
     return {"label": label, "chg5d": round(chg, 2) if chg is not None else None,
-            "total_yi": round(rows[-1]["total"] / 1e8, 1) if rows[-1]["total"] else None}
+            "total_yi": round(rows[-1]["total"] / 1e8, 1) if rows[-1]["total"] else None,
+            "codes_used": len(codes)}

@@ -55,17 +55,40 @@ class TestTotalSharesAtSkipsInvalidDelta:
         from core.calibration import total_shares_at
         assert total_shares_at(con, "510310", "2024-09-20") == pytest.approx(104.0)
 
-    def test_all_prior_invalid_returns_none(self, con):
+    def test_prior_day_valid_returns_its_shares(self, con):
+        """N-20a(2026-12-04 审计)：原测试名说「返回 None」实际断言 101.0,
+        名实矛盾且从未构造「全部前置日无效」场景。拆成两个测试。"""
         from core.calibration import total_shares_at
-        # 只留一个折算日在前 → 无有效日
         assert total_shares_at(con, "510310", "2024-09-17") == pytest.approx(101.0)
+
+    def test_all_prior_invalid_returns_none(self, con):
+        """真覆盖「所有前置日均无效」→ 返回 None。"""
+        from core.calibration import total_shares_at
+        # 把 09-16 与 09-17 都标记为无效 → 09-18 之前无有效日
+        con.execute("INSERT OR REPLACE INTO invalid_delta VALUES ('510310','2024-09-16','披露噪声')")
+        con.execute("INSERT OR REPLACE INTO invalid_delta VALUES ('510310','2024-09-17','披露噪声')")
+        con.commit()
+        assert total_shares_at(con, "510310", "2024-09-18") is None
 
 
 class TestCalibratedDailyFlowSkipsInvalidDelta:
     def test_latest_delta_uses_valid_rows(self, con):
+        """N-20b(2026-12-04 审计)：原断言 `nt_flow_yi is None` 与被测逻辑无关
+        （无 fund_holders 时函数 early-return,走不到 rows 查询),
+        即使删掉 invalid_delta 过滤该测试也照样通过。补锚点后断言真实 Δ 值。
+        """
         from core.calibration import calibrated_daily_flow
-        # 若最近差分跨折算日（问 09-19:最近两行=09-18 折算 202 与 09-17 的 101）
-        # 过滤后应取 09-19(103) vs 09-17(101),Δ=+2 亿份而非 +101 亿份
+        # 补两条锚点构造有效 θ。两期须落在「无折算」的区间内,且 Δ份额 >=0.5 亿,
+        # 否则 estimate_theta 判 valid=False（θ=None → 函数 early-return）。
+        # 09-19(103) 与 09-20(104):Δ=+1 亿份,Δ持仓=+1 亿 → θ=1.0
+        con.execute("INSERT INTO fund_holders VALUES ('510310','2024-09-19','中央汇金投资',100.0)")
+        con.execute("INSERT INTO fund_holders VALUES ('510310','2024-09-20','中央汇金投资',101.0)")
+        con.commit()
+        # 问 09-19:最近两行 09-18(折算 202)与 09-17(101)
+        # 过滤后应取 09-19(103) vs 09-17(101),Δ=+2 亿份,而非 +101 亿份;
+        # total_flow_yi = Δ份额 × close = 2 × 2.0 = 4.0 亿
         out = calibrated_daily_flow(con, "510310", "2024-09-19")
-        # 无锚点时返回 reason;关键是 rows 查询不炸、且不取折算日
-        assert out["nt_flow_yi"] is None  # 无 fund_holders → 无 θ
+        assert out["total_flow_yi"] == pytest.approx(4.0), (
+            f"跨折算日差分应过滤为 Δ+2 亿份(×close 2.0 = 4.0 亿),实际 {out}")
+        # 变异守护:若删掉 invalid_delta 过滤,Δ 会变成 103-202=-99 亿份 → total_flow=-198
+        assert out["total_flow_yi"] > 0

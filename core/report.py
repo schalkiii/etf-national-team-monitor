@@ -9,20 +9,17 @@
 - 多周期切换（全部/2年/1年/半年）+ dataZoom"""
 from __future__ import annotations
 
-import json
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 
-from core.config import ETF_POOL, REPORT_DIR, CORE_CODES, PROJECT_ROOT
+# L6(2026-12-04 审计)：删除未用 import（json/datetime/PROJECT_ROOT/atomic_write）
+# 与与 report_html 重复的 _LIGHT_COLOR_MAP。
+from core.config import ETF_POOL, REPORT_DIR, CORE_CODES
 from core.analysis import combined_core_description, compute_signals_for_date, persist_signals
 from core.nt_estimate import (estimate_theta_active, estimate_nt_series_refined,
                               align_to_grid, pick_card_value)
-from store.db import atomic_write
 
 _DISCLAIMER = "以上内容基于公开数据和量化分析，仅供参考，不构成投资建议。市场有风险，投资需谨慎。任何投资决策应结合个人风险承受能力、资金状况和投资目标独立判断，必要时咨询持牌专业机构。过往表现不预示未来收益。"
-
-_LIGHT_COLOR_MAP = {"红": "#d63031", "绿": "#00a65a", "灰": "#95a5a6"}
 
 
 def _latest_data_date(con: sqlite3.Connection) -> str:
@@ -70,13 +67,18 @@ def generate_report(con: sqlite3.Connection, date: str | None = None, out_dir=No
     return str(_write_html(con, date, signals, combined, out_dir=out_dir))
 
 
-def _invalid_delta_join(con: sqlite3.Connection) -> tuple[set[tuple[str, str]], bool]:
-    """返回 (无效Δshares集合, 表是否存在)。"""
+def _invalid_delta_join(con: sqlite3.Connection) -> tuple[dict[tuple[str, str], str], bool]:
+    """返回 ({(code,date): reason}, 表是否存在)。
+
+    H1(2026-12-04 审计)：reason 决定差分语义——折算日的次日差分有效（前后同为
+    折算后口径）,噪声日的次日差分必须丢弃。原先只返回集合,调用方整行剔除导致
+    折算日次日也被连带丢弃（每有一个折算日少算 2 天该标的流量）。
+    """
     try:
-        rows = con.execute("SELECT code, date FROM invalid_delta").fetchall()
-        return {(r["code"], r["date"]) for r in rows}, True
+        rows = con.execute("SELECT code, date, reason FROM invalid_delta").fetchall()
+        return {(r["code"], r["date"]): (r["reason"] or "") for r in rows}, True
     except sqlite3.OperationalError:
-        return set(), False
+        return {}, False
 
 
 def _sentiment_series(con: sqlite3.Connection, date: str) -> dict:
@@ -189,11 +191,17 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     rotation = {str(w): [] for w in ROT_WINDOWS}
     for code in CORE_CODES:
         for w in ROT_WINDOWS:
+            # M1(2026-12-04 审计)：门槛必须是 w+1——原 `min(w+1, 30)` 让 60/120/250
+            # 窗口全部退化为 30 行,界面标「250 日变化」实际只跨 29 个交易日。
+            # 另加 invalid_delta 过滤（折算日会机械放大 chg）。
             rows = con.execute(
                 """SELECT date, shares s FROM etf_daily
-                   WHERE code=? AND shares IS NOT NULL AND date<=? ORDER BY date DESC LIMIT ?""",
+                   WHERE code=? AND shares IS NOT NULL AND date<=?
+                     AND NOT EXISTS (SELECT 1 FROM invalid_delta iv
+                                     WHERE iv.code=etf_daily.code AND iv.date=etf_daily.date)
+                   ORDER BY date DESC LIMIT ?""",
                 (code, date, w + 1)).fetchall()
-            if len(rows) >= min(w + 1, 30) and rows[-1]["s"]:
+            if len(rows) >= w + 1 and rows[-1]["s"]:
                 chg = (rows[0]["s"] / rows[-1]["s"] - 1) * 100
                 rotation[str(w)].append({"code": code, "name": ETF_POOL[code]["name"].replace("ETF", ""),
                                          "chg": round(chg, 2)})
@@ -257,12 +265,19 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     # R5(2026-12-03 审计)：key 加 code 前缀,避免多标的同报告期互相覆盖
     # （原 `theta_by_period[period]` 后者覆盖前者,静默丢样本→期数变小→区间档位漂移）。
     theta_by_period: dict[str, dict] = {}
+    theta_failures: list[str] = []
     for code in CORE_CODES:
         try:
             for period, v in estimate_theta(con, code).items():
                 theta_by_period[f"{code}|{period}"] = v
-        except Exception:
-            continue
+        except Exception as exc:
+            # M2(2026-12-04 审计)：不再静默吞掉——标定失败会使 theta_by_period 为空,
+            # θ_active 退化为 1.0(全归因上界)且报告照常输出,违反「口径诚实」红线。
+            theta_failures.append(f"{code}: {type(exc).__name__}: {str(exc)[:120]}")
+    if theta_failures:
+        print(f"[report] WARNING: θ 标定失败 {len(theta_failures)} 个标的,已降级为全归因上界:")
+        for f in theta_failures:
+            print(f"  - {f}")
     theta_active, theta_n_periods = estimate_theta_active(theta_by_period)
 
     # 每日各核心标的 Δ份额×当日真实收盘价 → 总净申购(亿,真实口径)
@@ -272,8 +287,9 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
         "WHERE code IN (%s) AND shares IS NOT NULL AND date<=? ORDER BY date"
         % ",".join("?" * len(CORE_CODES))
     )
-    all_rows = [r for r in con.execute(daily_sql, (*CORE_CODES, date)).fetchall()
-                if not has_invalid or (r["code"], r["date"]) not in invalid_delta]
+    # H1(2026-12-04 审计)：不再整行剔除——by_date 保留全量,差分是否可用由
+    # nt_estimate 按 invalid_reasons 的 reason 判定（折算日次日有效,噪声日次日丢弃）。
+    all_rows = con.execute(daily_sql, (*CORE_CODES, date)).fetchall()
     # P2-5: close 缺失不得按 0 计入（会静默少算该 ETF 当日申赎）——
     # 按该标的最近一个有效收盘价前向填充;全历史无价则退化为 0 并留痕。
     last_close_by_code: dict[str, float] = {}
@@ -316,7 +332,8 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
     idx_by_etf = {c: idx_by_code.get(ETF_POOL[c]["index"], {}) for c in CORE_CODES}
     nt_est = estimate_nt_series_refined(by_date, idx_map, theta_active,
                                         idx_by_code=idx_by_etf, etf_features=etf_features,
-                                        n_anchor_periods=theta_n_periods)
+                                        n_anchor_periods=theta_n_periods,
+                                        invalid_reasons=invalid_delta if has_invalid else None)
     nt_aligned = align_to_grid(nt_est, dates_out)
     # theta 对外暴露基础锚点值（P1-5/R1 契约 [0.2,1.0],下界 2026-12-03 从 0.5 放宽）;
     # 当日实际连续归因系数另设 theta_effective,供区间图注展示。
@@ -431,6 +448,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
                "theta_n_anchor_periods": theta_n_periods,
                "hits": nt_est["hits"][di[nt_est["last_active"]]] if nt_est["last_active"] else [],
                "theta_base": theta_active, "theta_effective": nt_theta_effective,
+               "theta_calibrated": theta_n_periods > 0,
                "last_active": nt_est["last_active"], "card": nt_card},
         "resonance_days": resonance_days,
         "landing": landing, "landing_anchor": landing_anchor,

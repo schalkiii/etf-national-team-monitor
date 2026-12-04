@@ -12,7 +12,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("ETF_NTM_HOME", str(Path.home() / ".etf-ntm")))  # 数据与库文件统一目录(CI 可用环境变量重定向)
 DB_PATH = DATA_DIR / "etf_ntm.db"
 REPORT_DIR = DATA_DIR / "reports"
-LOG_PATH = DATA_DIR / "etf_ntm.log"
 
 # ---------------------------------------------------------------
 # 标的池：三层结构
@@ -45,7 +44,6 @@ ETF_POOL = {
 }
 
 CORE_CODES = [c for c, v in ETF_POOL.items() if v["tier"] == "core"]
-ALL_CODES = list(ETF_POOL.keys())
 
 # 估算净申购用的指数集（指数日线抓取去重清单）
 INDEX_CODES = sorted({v["index"] for v in ETF_POOL.values()} | {"sh000001"})  # 含上证综指作背景
@@ -76,6 +74,10 @@ PRICE_POS_HIGH_PCT = 80           # >80% 红
 FLOW_BUY_PCT = 95                 # 净申购分位 >95 绿
 FLOW_SELL_PCT = 5                 # <5 红
 INDEX_DROP_PCT = -1.5             # 指数当日跌 <= -1.5% → 护盘语境灯(绿)
+# M9(2026-12-04 审计)：方向判定用更宽松的护盘阈值,与 L3 灯的 -1.5 刻意区分——
+# 灯位要求"明确护盘语境"(严),方向判定只需"当日下跌"(宽,避免漏判)。
+DIRECTION_PROTECT_DROP_PCT = -1.0
+CONF_HIGH_LIGHT_COUNT = 4        # 同色灯 >=4 盏 → 基础置信度「高」（RESONANCE_COUNT=3 是共振门槛）
 MARKET_HOT_PCT = 80               # 两市成交额 MA5 滚动分位 >=80 红(过热)
 MARKET_COLD_PCT = 20              # <=20 绿(冷清)
 RESONANCE_COUNT = 3               # 同色灯 >=3 → 共振
@@ -101,3 +103,8 @@ NT_ENTITY_KEYWORDS = ["中央汇金投资", "中央汇金资产管理", "汇金�
 # ---------------------------------------------------------------
 PUSH_ON_FLIP_ONLY = True          # 相邻有效运行间方向翻转才推送
 FEISHU_WEBHOOK_ENV = "ETF_NTM_FEISHU_WEBHOOK"   # 密钥走环境变量,严禁硬编码
+
+# M11(2026-12-04 审计)：Δshares 的相邻有效点最大间隔（自然日）。
+# 原 10 天会误杀春节/国庆长假后首日（间隔可达 10-12 天）——而长假后首日恰是
+# 大额申赎高发日。放宽到 20 天：长假最长约 10 天 + 周末缓冲。
+MAX_SHARE_GAP_DAYS = 20

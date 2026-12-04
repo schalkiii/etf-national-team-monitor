@@ -155,10 +155,11 @@ class TestInvalidDeltaFilter:
         assert has and ("510300", "2026-06-02") in marked
 
     def test_join_graceful_without_table(self, con):
+        """H1：返回类型改为 {(code,date): reason} 映射,表缺失时为空 dict。"""
         conn, _ = con
         conn.execute("DROP TABLE invalid_delta")
         marked, has = _invalid_delta_join(conn)
-        assert marked == set() and has is False
+        assert marked == {} and has is False
 
     def test_filtered_day_excluded_from_diff(self, con):
         """被标记日之后一天的差分不使用被标记日份额（无跳变）。"""

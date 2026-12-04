@@ -33,7 +33,11 @@ def _build_series(n_days=90, jumps=None, idx_path="flat", codes=("510300",)):
             if i in jumps and c in jumps[i]:
                 share[c] += jumps[i][c] * 1e8
             else:
-                share[c] += 0.05e8
+                # M16(2026-12-04 审计)：基础增量改为伪随机分布——等值常量会让 p90
+                # 恰好等于该常量(89 样本里 88 个同值),常态日 q_evidence 也=1.0,
+                # 量级维度失效。伪随机(种子固定,可复现)让 p90 落在分布高分位,
+                # 常态日多数 q<1、跳变日 q=1,量级维度才真正被区分。
+                share[c] += (0.02 + 0.03 * ((i * 7919) % 11) / 11) * 1e8
         if idx_path == "down":
             px *= 0.99
         elif idx_path == "up":

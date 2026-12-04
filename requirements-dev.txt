@@ -1,0 +1,4 @@
+# 开发/CI 依赖（test.yml 安装）。
+# N-21(2026-12-04 审计)：pytest 钉版本——主版本升级会改变 fixture/approx 行为,
+# CI 红灯原因不明。
+pytest==9.0.3

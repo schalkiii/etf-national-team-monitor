@@ -65,6 +65,27 @@ def estimate_theta_active(theta_by_period: dict[str, dict]) -> tuple[float, int]
     return round(min(max(sum(active_thetas) / len(active_thetas), lo), hi), 3), len(active_thetas)
 
 
+# H1(2026-12-04 审计)：invalid_delta 的 reason 语义决定差分是否可用。
+# 折算日(splits)的 shares 是折算后真实值,前后同为折算后口径 → 次日差分有效;
+# 披露噪声(noise)的 shares 本身不可信 → 当日与次日差分都必须丢弃。
+INVALID_REASON_NOISE_KEYWORD = "噪声"
+
+
+def _skip_pair(invalid_reasons: dict | None, code: str, d0: str, d1: str) -> bool:
+    """H1：判断 (code, d0→d1) 这条差分是否应丢弃。
+
+    - d1 命中 invalid_delta → 丢弃（当日份额无申赎含义）
+    - d0 命中且 reason 为噪声 → 丢弃（基准值不可信）
+    - d0 命中且 reason 为折算 → 保留（前后同为折算后口径,差分有效）
+    """
+    if not invalid_reasons:
+        return False
+    if (code, d1) in invalid_reasons:
+        return True
+    r0 = invalid_reasons.get((code, d0))
+    return bool(r0 and INVALID_REASON_NOISE_KEYWORD in str(r0))
+
+
 def interval_low_coeff(n_anchor_periods: int | None) -> float:
     """区间下限系数随锚点样本自适应（P1-5）。
 
@@ -105,7 +126,8 @@ def is_active_day(total_flow: float, idx_chg: float | None, p90: float | None) -
 
 def estimate_nt_series(by_date: dict[str, dict[str, tuple[float, float]]],
                        idx_map: dict[str, float],
-                       theta_active: float) -> dict:
+                       theta_active: float,
+                       invalid_reasons: dict[tuple[str, str], str] | None = None) -> dict:
     """国家队估算主入口（纯函数）。
 
     参数：
@@ -125,7 +147,7 @@ def estimate_nt_series(by_date: dict[str, dict[str, tuple[float, float]]],
         prev_map, cur_map = by_date[d0], by_date[d1]
         total_flow = 0.0
         for code, (s, px) in cur_map.items():
-            if code in prev_map:
+            if code in prev_map and not _skip_pair(invalid_reasons, code, d0, d1):
                 total_flow += (s - prev_map[code][0]) / 1e8 * px
         total_series.append(total_flow)
         date_series.append(d1)
@@ -148,7 +170,7 @@ def estimate_nt_series(by_date: dict[str, dict[str, tuple[float, float]]],
         nt_daily.append(round(nt_flow, 1))
         nt_flags.append(1 if active else 0)
         cum += nt_flow
-        nt_cum.append(round(cum, 1))
+        nt_cum.append(round(cum, 2))
 
     return {
         "daily": nt_daily, "cum": nt_cum, "total": nt_total, "active": nt_flags,
@@ -177,7 +199,8 @@ def estimate_nt_series_refined(
         theta_active: float,
         idx_by_code: dict[str, dict[str, float]] | None = None,
         etf_features: dict[str, dict[str, dict]] | None = None,
-        n_anchor_periods: int | None = None) -> dict:
+        n_anchor_periods: int | None = None,
+        invalid_reasons: dict[tuple[str, str], str] | None = None) -> dict:
     """精细化估算主入口（纯函数,refined 模式）。
 
     与 legacy 三点区别：
@@ -208,7 +231,7 @@ def estimate_nt_series_refined(
         d0, d1 = sorted_dates[i - 1], sorted_dates[i]
         prev_map, cur_map = by_date[d0], by_date[d1]
         for code, (s, px) in cur_map.items():
-            if code in prev_map:
+            if code in prev_map and not _skip_pair(invalid_reasons, code, d0, d1):
                 flows_by_code[code][d1] = (s - prev_map[code][0]) / 1e8 * px
 
     low_coeff = interval_low_coeff(n_anchor_periods)
@@ -244,15 +267,16 @@ def estimate_nt_series_refined(
         # 卖出日：沿用 legacy 聚合判据（卖出方向精细化待锚点丰富后再做）
         if (day_total < 0 and idx_chg is not None and idx_chg > 0
                 and p90_global is not None and abs(day_total) >= p90_global):
-            nt_flow = round(day_total * theta_active, 1)
+            nt_flow = round(day_total * theta_active, 2)
             nt_flags.append(1)
             nt_theta_daily.append(theta_active)
             nt_hits.append([{"code": "ALL", "flow": round(day_total, 1),
                              "score": 1.0, "theta": theta_active, "reason": "sell"}])
             # 卖出日 nt_flow<0：全归因更负为下界，60% 归因更接近 0 为上界，
             # 必须排序保证 low <= high（卡片/推送按 low~high 顺序展示）。
-            nt_low.append(round(nt_flow, 1))
-            nt_high.append(round(nt_flow * low_coeff, 1))
+            lo_r, hi_r = round(nt_flow, 2), round(nt_flow * low_coeff, 2)
+            nt_low.append(min(lo_r, hi_r))
+            nt_high.append(max(lo_r, hi_r))
         else:
             # 买入日：ETF 级多证据评分 + 连续 θ
             contrib = low = high = weighted_theta = hit_weight = 0.0
@@ -262,7 +286,13 @@ def estimate_nt_series_refined(
                 if flow <= 0:
                     continue
                 p90_i = p90_by_code.get(code)
-                q_evidence = min(1.0, flow / p90_i) if p90_i and p90_i > 0 else 0.5
+                # H2(2026-12-04 审计)：p90 不可估(样本<60日)时不得参与命中。
+                # 原实现取常数 0.5,恰好使 score = 0.55×0.5 + 0.20×1.0(深跌) + 0.15×0.5
+                # = 0.55 = REFINED_HIT_SCORE,`<` 比较不成立 → 微小申购被按 75% 归因。
+                # 量级证据缺失时无法判断"是否达历史 p90",该标的不应计入。
+                if not p90_i or p90_i <= 0:
+                    continue
+                q_evidence = min(REFINED_Q_FULL, flow / p90_i)
 
                 dd = _drawdown_from_series(idx_by_code.get(code) or idx_map, d1)
                 dd_evidence = (min(1.0, abs(dd) / abs(REFINED_DD_FULL))
@@ -300,16 +330,22 @@ def estimate_nt_series_refined(
                              "dd": round(dd, 2) if dd is not None else None,
                              "pos": round(pos, 3), "vol": round(vol_ratio, 2)})
             hits.sort(key=lambda h: -h["flow"])
-            nt_flow = round(contrib, 1)
+            # L10：中枢与区间统一 2 位小数,否则 round 精度不一致会让
+            # low <= mid <= high 在小流量日被破坏。
+            nt_flow = round(contrib, 2)
             nt_flags.append(1 if hits else 0)
             nt_theta_daily.append(round(weighted_theta / hit_weight, 3) if hit_weight else 0.0)
             nt_hits.append(hits)
-            nt_low.append(round(low, 1))
-            nt_high.append(round(high, 1))
+            # L10/M16(2026-12-04 审计)：区间保留 2 位小数——原 round(...,1) 在小流量
+            # 命中日会把 low 与 high round 到同值,区间宽度塌成 0,丢失不确定性表达。
+            # 同时保证 low <= high（买入日 low 用 low_coeff<1,恒成立;卖出日已单独排序）。
+            lo_r, hi_r = round(low, 2), round(high, 2)
+            nt_low.append(min(lo_r, hi_r))
+            nt_high.append(max(lo_r, hi_r))
 
         nt_daily.append(nt_flow)
         cum += nt_flow
-        nt_cum.append(round(cum, 1))
+        nt_cum.append(round(cum, 2))
 
     return {
         "daily": nt_daily, "cum": nt_cum, "total": nt_total, "active": nt_flags,

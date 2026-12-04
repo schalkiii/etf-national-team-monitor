@@ -1,5 +1,68 @@
 # CHANGELOG
 
+## v2.27 (2026-12-04) — 第二轮审计全量修复（H1-H4 / N-1~N-22 / M1-M16）
+
+> 依据第二轮三技能审计（project-audit + software-improvement + neat-freak）。
+> 207 用例通过（167→207,+40）。**重点：验证运行态日志而非只看代码**——
+> 首轮 v2.25 的 DB 校验与 summary 因 YAML heredoc 缩进从未执行,本轮同样方法论。
+
+### 高危（数据正确性）
+- **H1** `invalid_delta` 整行剔除导致**次日差分被连带丢弃**（`code in prev_map` 失败）,
+  每有一个折算/噪声日少算 2 天流量。改为 `by_date` 保留全量 + 按 reason 判定：
+  折算日次日差分有效（前后同为折算后口径）、噪声日次日丢弃。
+- **H2** p90 不可估（样本<60日）时 `q_evidence=0.5` 恰好使 score=0.55=阈值 → `<` 不成立
+  → 0.01 亿申购被按 θ=0.753 归因。改为量级证据缺失即不参与命中。
+- **H3** 头条 `combined_core_description` 漏过滤 `invalid_delta`（全项目唯一）;
+  且仅过滤行不够（窗口首尾仍跨折算,实测仍 +100%）→ 改为剔除窗口内受影响的标的。
+- **H4** `report_html:428` 裸 `nt_cum_last` + `:385` 裸 `chg5d` 在空数据时抛 TypeError。
+- **N-6** `fetch_margin_sse` 的 `row["信用交易日期"]` 无列校验 → akshare 改列名即整链崩溃。
+- **N-7** `szse_shares` 日期未归一化 → 脏日期写入致深市 6 只 ETF 份额静默丢失、
+  `MAX(date)` 字符串比较跳到未来。新增 `norm_date()`（含非法日期严格校验）。
+
+### CI / 部署
+- **N-1** wretry 内嵌 `deploy-pages@v4` 是唯一浮动 tag（dependabot 对 `with.action`
+  字符串不可见）→ 钉 SHA 并升 v5.0.1,与 pages.yml 对齐。
+- **N-2** `permissions` 补 `actions: read`（artifact 轮询所需）。
+- **N-13** `git show > file || warn` 留 0 字节文件并被持久化 → 告警永久失效 + 飞书状态丢失;
+  改为临时文件 + `-s` 判非空。
+- **N-14** run summary 拆独立 step + `always()`（失败也写）+ 去 `|| true` + 含 fetch_log 健康度。
+- **N-16/17/18** test.yml 加 concurrency + actionlint 门禁;dependabot 加 groups/上限;
+  token 不再写入 `.git/config`。
+- **N-15** 修正 R4 注释事实错误（默认 `run:` 是 `bash -e`,无 pipefail）。
+
+### 口径诚实
+- **M2** θ 标定异常不再静默吞掉（会退化为全归因上界 1.0 且无日志）,改为告警 + `theta_calibrated` 标志。
+- **M3** 0 期锚点不再误报「单期」,改为「未标定（按全归因上界计）」。
+- **M5** 「窗口累计」明确定义为全历史（含起止日）,避免与图1 近半年视图混淆。
+- **M9/M11** 护盘阈值与长假间隔阈值集中到 config（`DIRECTION_PROTECT_DROP_PCT`/
+  `CONF_HIGH_LIGHT_COUNT`/`MAX_SHARE_GAP_DAYS`）;原 10 天阈值会误杀春节/国庆后首日。
+- **N-11** 份额是唯一信号源 → 硬门禁（份额全灭即阻断推送）;融资降级为灰灯不阻断。
+
+### 架构与工程
+- **N-8** `daily_incremental` 的 K 线改为真增量（原每日全量重拉 2020 至今 29 标的 ≈116 请求）。
+- **N-9** `http_get_json` 对齐 `_retry_call`：jitter、确定性错误不重试、失败有告警。
+- **N-10** `log_fetch` 的 commit 可选 + 「成功」日志移到 `repair_existing` 之后。
+- **N-12** schema 迁移骨架（`_MIGRATIONS` 按版本执行 ALTER,非数字版本号降级处理）。
+- **N-21/N-22** 补 `Pillow`（截图脚本必需,原缺失）、钉 `pandas==3.1.1`、新增 `requirements-dev.txt`;
+  gitignore 补 `data/`（含 token 落盘风险）。
+- **L3/L6** 删零引用死代码（`LOG_PATH`/`ALL_CODES`/report.py 未用 import 与重复常量）。
+- **M1** 结构轮动窗口门槛改 `w+1`（原 `min(w+1,30)` 让 60/120/250 全退化为 30 日）。
+
+### 测试
+- **M16/L10** 测试夹具 p90 退化修正 + 断言改为定位跳变日（原所有 `[-1]` 测的都是常态日）;
+  区间保留 2 位小数防小流量日宽度塌成 0。
+- **N-19** 新增 `test_coverage_gaps.py`（36 用例）：upsert_* 幂等与列保留契约、
+  L1/L2/L3 灯位边界、MAD 异常、resonance 边界、push 状态机翻转/失败不落盘、
+  http 重试语义、K 线增量。
+- **N-20** 三处假断言纠偏（变异测试验证）：`test_all_prior_invalid_returns_none`
+  名实矛盾、`test_latest_delta_uses_valid_rows` 断言与被测逻辑无关、
+  `test_stale_calendar_self_heals` 自愈被 mock 掉（改为真实自愈 + 份额断言 + patch 时间）。
+- **M12** `publish_xhs` JSON-RPC error 不再误判已登录,发布失败非零退出。
+
+### 验证
+207 passed + 1 skipped;CLI 全链路（report/calibrate/backtest/events）通过;
+N-20b/N-20c 经变异测试验证（删过滤/还原原 bug → 测试必须失败）。
+
 ## v2.26 (2026-12-03) — 第二轮审计全量修复（R1-R11）
 
 > 依据 `AUDIT-REPORT-2026-12-03.md`，11 条建议全部落地，146 用例通过（+15）。

@@ -97,15 +97,29 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     return con
 
 
+# N-12(2026-12-04 审计)：真正的迁移骨架。_SCHEMA 全是 CREATE TABLE IF NOT EXISTS,
+# 对已存在的表完全无效——data-snapshot 是长期存活的存量库,新增列时不会补列,
+# init_db 静默成功随后查询抛 `no such column`。按版本号逐步执行 ALTER。
+_MIGRATIONS: dict[int, list[str]] = {
+    1: [],  # v0→v1：_SCHEMA 的 IF NOT EXISTS 已建齐,无需 ALTER
+    # 2: ["ALTER TABLE etf_daily ADD COLUMN new_col REAL"],
+}
+
+
 def init_db(con: sqlite3.Connection) -> None:
-    # R6(2026-12-03 审计)：先建表再写版本号,版本号用于后续迁移门禁。
-    # 当前 schema 仍为 v1；未来加列时在此按 old_version 分支执行 ALTER。
     con.executescript(_SCHEMA)
     row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-    old_version = int(row["value"]) if row else 0
-    if old_version < SCHEMA_VERSION:
-        # 迁移钩子：v0→v1 无需 ALTER（_SCHEMA 的 IF NOT EXISTS 已建齐）
-        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+    try:
+        old_version = int(row["value"]) if row else 0
+    except (TypeError, ValueError):
+        # 手工改库/损坏导致非数字版本号 → 保守视为 0,重跑全部迁移
+        print(f"[db] WARNING: schema_version 非数字({row['value']!r}),按 0 处理")
+        old_version = 0
+    for v in range(old_version + 1, SCHEMA_VERSION + 1):
+        for stmt in _MIGRATIONS.get(v, []):
+            con.execute(stmt)
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),))
     con.commit()
 
     # ---- R6：写库集中到 store 层（fetch 只做请求与解析）----
@@ -186,9 +200,13 @@ def atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def log_fetch(con: sqlite3.Connection, source: str, task: str, ok: bool, rows: int = 0, detail: str = "") -> None:
+def log_fetch(con: sqlite3.Connection, source: str, task: str, ok: bool, rows: int = 0,
+              detail: str = "", commit: bool = True) -> None:
+    """N-10(2026-12-04 审计)：commit 可选——调用方需要把「成功」日志与后续步骤
+    （如 repair_existing）绑成一个事务时传 commit=False,避免先写「成功」再失败。"""
     con.execute(
         "INSERT INTO fetch_log (source, task, ok, rows, detail) VALUES (?,?,?,?,?)",
         (source, task, 1 if ok else 0, rows, detail[:500]),
     )
-    con.commit()
+    if commit:
+        con.commit()

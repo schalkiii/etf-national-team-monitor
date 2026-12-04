@@ -1,16 +1,34 @@
 # R11(2026-12-03 审计)：action SHA 与依赖版本的定期升级提醒。
+# N-17(2026-12-04 审计)：加 groups/上限/major 管控——首轮 6 个 major 同日合并
+# 无灰度,且其中一个因改同一批文件冲突需人工收尾。
 # 升级 PR 必须跑完整 pytest + CLI 全链路 + 数据源实测后才可合并。
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"          # action 安全补丁不宜等一个月
+    open-pull-requests-limit: 10
+    groups:
+      pages-actions:
+        patterns:
+          - "actions/configure-pages"
+          - "actions/upload-pages-artifact"
+          - "actions/deploy-pages"
+      core-actions:
+        patterns:
+          - "actions/checkout"
+          - "actions/setup-python"
     commit-message:
       prefix: "chore(deps)"
+
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "monthly"
+    open-pull-requests-limit: 5
+    groups:
+      runtime-deps:
+        patterns: ["akshare", "pandas", "Pillow"]
     commit-message:
       prefix: "chore(deps)"

@@ -16,6 +16,9 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  # N-2(2026-12-04 审计)：显式声明 actions: read——artifact 轮询的 gh api 需要它,
+  # 且一旦声明 permissions 未列出的 scope 全部置 none（不继承默认）。
+  actions: read
 
 concurrency:
   # R4(2026-12-03 审计)：与 pages.yml 共用并发组,防止手工部署覆盖当日定时部署。
@@ -48,11 +51,25 @@ jobs:
             git fetch --depth=1 origin data-snapshot
             git show origin/data-snapshot:etf_ntm.db > data/etf_ntm.db
             # 推送翻转状态文件（丢失会导致飞书重复推送）
-            git show origin/data-snapshot:last_signal_state.json > data/last_signal_state.json 2>/dev/null \
-              || echo "::warning::快照无 last_signal_state.json,首推将视为初始状态"
+            # N-13(2026-12-04 审计)：不能直接 `git show > file || warn`——shell 重定向
+            # 先于命令执行,失败时已创建 0 字节文件;该文件随后被 Push 步骤持久化,
+            # 下次 run 的 git show "成功"(返回空)→ 告警永久失效、飞书状态丢失。
+            # 改为先写临时文件 + `-s` 判非空,成功才落位。
+            if git show origin/data-snapshot:last_signal_state.json > /tmp/lss.json 2>/dev/null \
+               && [ -s /tmp/lss.json ]; then
+              mv /tmp/lss.json data/last_signal_state.json
+            else
+              rm -f /tmp/lss.json data/last_signal_state.json
+              echo "::warning::快照无 last_signal_state.json,首推将视为初始状态"
+            fi
             # P1-4：读取上次成功部署的 site sha1,用于补偿"提交已推但部署失败"的漂移
-            git show origin/data-snapshot:deployed_site.sha1 > data/deployed_site.sha1 2>/dev/null \
-              || echo "::warning::快照无 deployed_site.sha1,首次部署后写入"
+            if git show origin/data-snapshot:deployed_site.sha1 > /tmp/dss.sha1 2>/dev/null \
+               && [ -s /tmp/dss.sha1 ]; then
+              mv /tmp/dss.sha1 data/deployed_site.sha1
+            else
+              rm -f /tmp/dss.sha1 data/deployed_site.sha1
+              echo "::warning::快照无 deployed_site.sha1,首次部署后写入"
+            fi
             echo "DB snapshot restored: $(du -h data/etf_ntm.db | cut -f1)"
           else
             echo "::warning::data-snapshot 分支不存在,首次运行将执行全量 bootstrap"
@@ -67,15 +84,17 @@ jobs:
           else
             python scripts/daily_job.py
           fi
-          # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary,
-          # 失败排查不再靠逐步骤翻日志。
-          # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary。
-          # 注意不能用 heredoc——YAML `run: |` 保留缩进,heredoc 内 Python 带缩进会
-          # IndentationError(2026-12-03 实测:只回显未执行)。改用 python -c。
-          # R11(2026-12-03 审计)：采集健康度写入 run summary。
-          # 用单行 python -c：多行字符串在 bash 里会被拆成多条命令(实测未执行),
-          # heredoc 则因 YAML `run: |` 保留缩进而 IndentationError。
-          python -c "import os,sqlite3;db=os.path.join(os.environ.get('ETF_NTM_HOME','data'),'etf_ntm.db');con=sqlite3.connect(db);n=con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];d=con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];con.close();open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8').write(f'### 采集摘要\n- 份额行数: {n}\n- 最新数据日: {d}\n');print(f'summary ok: {n} 行, {d}')" || true
+
+      - name: Write run summary
+        # N-14(2026-12-04 审计)：独立 step + always(),失败时也要写 summary
+        # （原实现嵌在 daily 步骤内,bash -e 下 daily_job 失败即中止,summary 永不写入）;
+        # 去掉 `|| true` 吞错,改为显式 ::warning::。
+        if: ${{ always() }}
+        env:
+          DAILY_OUTCOME: ${{ steps.daily.outcome }}
+        run: |
+          python -c "import os,sqlite3;db=os.path.join(os.environ.get('ETF_NTM_HOME','data'),'etf_ntm.db');con=sqlite3.connect(db);n=con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];d=con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];logs=con.execute('SELECT source,task,ok,rows,detail FROM fetch_log ORDER BY id DESC LIMIT 8').fetchall();con.close();f=open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8');f.write('### 采集摘要\\n');f.write(f'- daily outcome: {os.environ.get(chr(68)+chr(65)+chr(73)+chr(76)+chr(89)+chr(95)+chr(79)+chr(85)+chr(84)+chr(67)+chr(79)+chr(77)+chr(69),chr(63))}\\n');f.write(f'- 份额行数: {n}\\n- 最新数据日: {d}\\n- fetch_log 近 8 条:\\n');[f.write(f'  - {r[0]}/{r[1]} ok={r[2]} rows={r[3]} {r[4] or chr(32)}\\n') for r in logs];f.close();print(f'summary ok: {n} 行, {d}')" \
+            || echo "::warning::run summary 写入失败(DB 缺失或被锁)"
 
       - name: Sync report to site
         run: |
@@ -138,9 +157,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for i in $(seq 1 30); do
-            # R4(2026-12-03 审计)：不用 `gh api | grep -q`——Actions 默认 shell 带
-            # -o pipefail,grep -q 命中即退会让 gh api 收 SIGPIPE(141),整条 pipeline
-            # 被误判失败。改为先取输出到变量再判空。
+            # R4：不用 `gh api | grep -q`——grep -q 命中即退会让上游收 SIGPIPE(141)。
+            # 注：本 workflow 未声明 shell:,默认是 `bash -e`（无 pipefail）;若将来
+            # 显式加 `shell: bash`（带 -o pipefail）,该 pipeline 会被误判失败。
+            # 取输出到变量再判空,对两种 shell 配置都安全。
             ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
               --jq '.artifacts[]? | select(.name == "github-pages") | .id')
             if [ -n "$ids" ]; then
@@ -159,7 +179,9 @@ jobs:
         if: env.SITE_CHANGED == 'yes'
         uses: Wandalen/wretry.action@e94c43bf2e865e7dbbd90b0c1061053f5888932a  # v3.8.0 钉 SHA,供应链固定
         with:
-          action: actions/deploy-pages@v4
+          # N-1(2026-12-04 审计)：wretry 的 `action:` 是字符串,dependabot 不可见,
+          # 必须人工与 pages.yml 同步钉 SHA（否则生产部署长期漂在浮动 tag 上）。
+          action: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346  # v5.0.1
           attempt_limit: 4
           attempt_delay: 20000  # 每次重试间隔 20s
           with: |
@@ -196,7 +218,8 @@ jobs:
           git checkout -q -b data-snapshot
           git add etf_ntm.db
           # 推送翻转状态一并持久化（可能不存在:webhook 未配置时）
-          test -f last_signal_state.json && git add last_signal_state.json || true
+          # N-13：`-s` 拒绝 0 字节文件,避免把空状态推进快照
+          test -s last_signal_state.json && git add last_signal_state.json || true
           # P1-4：仅在本 run 实际完成部署后推进"已部署站点"标记;
           # 若 SITE_CHANGED=no 走旧标记,不误标部署
           # 只有部署步骤确实成功才推进标记;部署失败留旧标记,下次 run 补偿重部署
@@ -207,7 +230,9 @@ jobs:
           # 无暂存变化(内容级)则跳过提交与推送,避免空 commit
           git diff --cached --quiet && { echo "DB 快照无变化,跳过推送"; exit 0; }
           git commit -q -m "db snapshot $(date -u +%F)"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push -q origin HEAD:data-snapshot --force
+          # N-18(2026-12-04 审计)：token 不写入 .git/config（落盘 + 失败时可能
+          # 进日志）。改用一次性 URL 直推,凭据不持久化。
+          git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:data-snapshot --force
         env:
           GITHUB_TOKEN: ${{ github.token }}

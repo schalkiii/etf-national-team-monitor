@@ -117,7 +117,16 @@ def build_content(cd: dict, date: str) -> tuple[str, str]:
 def check_login() -> bool:
     try:
         result = _mcp_call("check_login_status")
-        for item in result.get("result", {}).get("content", []):
+        # M12(2026-12-04 审计)：JSON-RPC error 必须先判——原实现只在
+        # result.content 里找「未登录」,error 响应无 content → 循环不执行
+        # → 误判已登录并继续发布。
+        if result.get("error"):
+            print(f"[check_login] MCP error: {result['error']}")
+            return False
+        content = result.get("result", {}).get("content", [])
+        if not content:
+            return False  # 无内容视为未确认登录
+        for item in content:
             text = item.get("text", "")
             if "未登录" in text or "❌" in text:
                 return False
@@ -182,7 +191,15 @@ def main() -> None:
         raise SystemExit(1)
 
     result = publish(title, body, images, args.public)
-    print(f"\n发布结果: {json.dumps(result, ensure_ascii=False)[:300]}")
+    # M12(2026-12-04 审计)：发布失败必须非零退出——原实现只 print 截断 JSON,
+    # 失败也 exit 0,CI/人工调用无法感知。
+    err = result.get("error")
+    is_err = bool(err) or bool(result.get("result", {}).get("isError"))
+    if is_err:
+        detail = json.dumps(err or result.get("result"), ensure_ascii=False)[:500]
+        print(f"\n[!] 发布失败: {detail}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"\n发布成功: {json.dumps(result, ensure_ascii=False)[:300]}")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,34 @@ import urllib.request
 from core.config import HTTP_RETRIES, HTTP_TIMEOUT, RETRY_BACKOFF, TENCENT_KLINE_URL
 
 
+def norm_date(d) -> str | None:
+    """N-7(2026-12-04 审计)：日期归一化为 ISO YYYY-MM-DD,非法返回 None。
+
+    akshare 上游日期可能是 'YYYYMMDD' / 'YYYY-MM-DD' / date / Timestamp。
+    未归一化直接 str() 会写入脏日期（'20261202' 或 '2026-12-02 00:00:00'）,
+    导致与 calendar 永不匹配、MAX(date) 字符串比较跳到未来、份额静默丢失。
+    """
+    import datetime as _dt
+    import re as _re
+    if d is None:
+        return None
+    if isinstance(d, (_dt.datetime, _dt.date)):
+        return d.strftime("%Y-%m-%d")
+    s = str(d).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return None
+    s = s[:10]
+    if len(s) == 8 and s.isdigit():
+        s = f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:  # 格式合法但日期非法（2026-13-45）也要拒绝
+        _dt.datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return s
+
+
 def _warn(msg: str) -> None:
     """诊断可见化：akshare 源失败不再静默吞异常（CI 日志此前无任何线索）。"""
     print(f"[sources] WARNING: {msg}", file=sys.stderr, flush=True)
@@ -39,16 +67,31 @@ def _retry_call(fn, *args, **kwargs):
 
 
 def http_get_json(url: str, timeout: int = HTTP_TIMEOUT) -> dict | None:
-    """GET + 重试退避。全败返回 None（优雅降级，不抛异常）。"""
+    """GET + 重试退避。全败返回 None（优雅降级，不抛异常）。
+
+    N-9(2026-12-04 审计)：与 _retry_call 对齐三件套——原实现无 jitter、
+    对确定性错误也重试 3 次、失败零日志（一个标的采集失败在 CI 日志完全不可见,
+    与 R8「失败不再静默吞异常」的初衷自相矛盾）。
+    """
+
+    def _fetch():
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
+
+    last_exc = None
     for attempt in range(1, HTTP_RETRIES + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", errors="replace"))
-        except Exception:
-            if attempt == HTTP_RETRIES:
-                return None
-            time.sleep(RETRY_BACKOFF * attempt)
+            return _fetch()
+        except Exception as exc:  # noqa: BLE001 - 数据源异常统一降级
+            last_exc = exc
+            # 确定性错误（上游返回 HTML 错误页/编码异常）重试无意义
+            if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError,
+                                ValueError, TypeError, AttributeError)):
+                break
+            if attempt < HTTP_RETRIES:
+                time.sleep(RETRY_BACKOFF * attempt + random.uniform(0, 0.5))
+    _warn(f"http_get_json 失败: {type(last_exc).__name__}: {str(last_exc)[:200]}")
     return None
 
 
@@ -158,13 +201,19 @@ def szse_shares(start: str, end: str) -> dict[str, dict[str, float]]:
         _warn(f"szse_shares({start}-{end}) 上游列变更: {list(df.columns)[:8]}")
         return {}
     out: dict[str, dict[str, float]] = {}
+    bad_dates = 0
     for _, row in df.iterrows():
         try:
             code = str(row["基金代码"]).zfill(6)
-            d = str(row["日期"])
+            d = norm_date(row["日期"])
+            if not d:
+                bad_dates += 1
+                continue
             out.setdefault(code, {})[d] = float(row["基金份额"])
         except (TypeError, ValueError):
             continue
+    if bad_dates:
+        _warn(f"szse_shares({start}-{end}) 跳过 {bad_dates} 行非法日期")
     return out
 
 

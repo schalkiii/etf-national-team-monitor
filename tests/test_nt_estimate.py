@@ -96,11 +96,23 @@ class TestEstimateThetaActive:
         theta, n = estimate_theta_active(periods)
         assert theta == 0.7 and n == 1
 
-    def test_clamp_upper_bound(self):
-        """均值 >1.0 截断到 1.0（clamp 上界守护,P6-2）。"""
+    def test_theta_above_one_not_truncated(self):
+        """M4(2026-12-04 审计)：θ>1 合法（国家队增持超总增量）,不得截成 1.0。
+
+        真实库 2025Q1 θ=1.211 曾被压成 1.0,系统性抬高其余区间的相对权重。
+        """
         periods = {"p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 1.2}}
         theta, n = estimate_theta_active(periods)
-        assert theta == 1.0 and n == 1
+        assert theta == 1.2 and n == 1
+
+    def test_clamp_upper_bound(self):
+        """均值 >1.5 截断到 1.5（clamp 上界守护；M4 从 1.0 放宽）。"""
+        periods = {"p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 1.4}}
+        theta, n = estimate_theta_active(periods)
+        assert theta == 1.4 and n == 1, "1.4 在 [0.2,1.5] 内,不应截断"
+        periods2 = {"p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 1.6}}
+        theta2, _ = estimate_theta_active(periods2)
+        assert theta2 == 1.0, "θ>1.5 的区间不参与均值 → 无有效区间 → 1.0 全归因"
 
     def test_clamp_lower_bound(self):
         """均值 <0.2 截断到 0.2（clamp 下界守护,P1-5:从 0.5 放宽,低占比标的不被抬高）。"""

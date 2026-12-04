@@ -275,12 +275,14 @@ class TestCardSameSource:
         nt = cd["nt"]
         card = nt["card"]
         assert set(("date", "mid", "low", "high", "theta", "label")) <= card.keys()
+        # L14：CD 不再携带 low/high 全量数组（前端零使用,payload 膨胀）;
+        # 同源性改为直接比对 card.mid 与 nt.daily 的对应日,区间自包含性由 card 自身保证。
         di = {d: i for i, d in enumerate(nt["dates"])}
         if card["date"] in di:
             i = di[card["date"]]
             assert card["mid"] == nt["daily"][i]
-            assert card["low"] == nt["low"][i]
-            assert card["high"] == nt["high"][i]
+        assert "low" not in nt and "high" not in nt, (
+            "CD.nt 不应再携带 low/high 全量数组（L14 payload 清理）")
         # R10：夹具含回撤期大额申购,必须产生活跃日;不允许条件跳过关键断言。
         assert card["mid"] is not None and card["mid"] != 0, "夹具应产生活跃日中枢"
         assert card["low"] <= card["mid"] <= card["high"], "card 区间必须包含中枢"

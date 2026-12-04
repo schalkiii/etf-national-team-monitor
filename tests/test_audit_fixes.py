@@ -395,3 +395,149 @@ class TestJumpDayLocating:
         for a, lo, hi_ in zip(est["active"], est["low"], est["high"]):
             if a:
                 assert hi_ - lo > 0, f"活跃日区间宽度塌成 0: low={lo} high={hi_}"
+
+
+class TestDrawdownEvidenceContinuity:
+    """M15（2026-12-04 终审修）：回撤证据连续,不得在阈值处 0→0.6 阶跃。
+
+    终审修：原测试在测试里重写映射公式（写死 start=-2.0）,只断言自己的实现——
+    生产代码改了公式测试仍全绿。现改为调用生产函数,断言实际 hits 的 score 单调。
+    """
+
+    def test_production_dd_evidence_monotonic(self):
+        """调用 estimate_nt_series_refined,断言实际 score 随回撤单调且无阶跃。"""
+        scores = []
+        for dd in (-2.9, -3.0, -3.1):
+            # 构造:90 日平稳序列 + 第 88 日大额申购,指数按指定 dd 下跌
+            by_date, idx_map = _build_series(90, jumps={88: {"510300": 30.0}}, idx_path="flat")
+            # 覆盖最后一日指数为指定回撤
+            dates = list(idx_map)
+            base = idx_map[dates[-2]]
+            idx_map[dates[-1]] = round(base * (1 + dd / 100), 2)
+            est = E.estimate_nt_series_refined(by_date, idx_map, 1.0)
+            hits = est["hits"][-1]
+            scores.append(hits[0]["score"] if hits else 0.0)
+        assert scores == sorted(scores), f"生产 score 应随回撤单调: {scores}"
+        assert scores[1] - scores[0] < 0.15, f"阈值处不得阶跃: {scores}"
+        assert scores[2] - scores[1] < 0.15, f"阈值处不得阶跃: {scores}"
+
+    def test_constants_wired(self):
+        """起坡点常量存在且被生产代码引用（防测试与实现脱钩）。"""
+        assert E.REFINED_DD_START == -2.0
+        assert E.REFINED_DD_FULL == -5.0
+        src = Path(__file__).resolve().parents[1].joinpath('core/nt_estimate.py').read_text(encoding='utf-8')
+        assert 'REFINED_DD_START' in src.split('def estimate_nt_series_refined')[1]
+
+class TestThetaAboveOne:
+    """M4（2026-12-04 审计）：θ>1 合法,不得截成 1.0。"""
+
+    def test_theta_121_preserved(self):
+        from core.nt_estimate import estimate_theta_active
+        periods = {"p1": {"valid": True, "delta_nt_yi": 108.74, "theta": 1.211}}
+        theta, n = estimate_theta_active(periods)
+        assert theta == pytest.approx(1.211) and n == 1
+
+    def test_mixed_theta_not_biased_to_one(self):
+        """θ=0.6 与 θ=1.2 的均值应为 0.9（原实现截断后为 0.8,系统性偏高）。"""
+        from core.nt_estimate import estimate_theta_active
+        periods = {
+            "p1": {"valid": True, "delta_nt_yi": 50.0, "theta": 0.6},
+            "p2": {"valid": True, "delta_nt_yi": 60.0, "theta": 1.2},
+        }
+        theta, n = estimate_theta_active(periods)
+        assert theta == pytest.approx(0.9) and n == 2
+
+
+
+
+class TestCaptionConstantsBinding:
+    """L11（2026-12-04 审计）：图注数字必须引用常量,不得硬编码。"""
+
+    def test_no_hardcoded_policy_numbers(self):
+        """终审修：扫描范围从 report_html 扩展到 publish_xhs（三处口径分叉风险）。"""
+        root = Path(__file__).resolve().parents[1]
+        src = (root / 'core/report_html.py').read_text(encoding='utf-8')
+        pub = (root / 'scripts/publish_xhs.py').read_text(encoding='utf-8')
+        # 模板里不得出现这些字面量（应全部是 {CONST} 插值）
+        for bad in ('≥0.55 才命中', '0.45 + 0.55 × 证据分',
+                    '1 期 40%、2 期 50%', '历史 90 分位'):
+            assert bad not in src, f"图注仍硬编码: {bad}"
+        # publish 文案同样不得硬编码策略数字
+        for bad in ('≥0.55 命中', '×(0.45+0.55×证据分)',
+                    '0/1期40%、2期50%'):
+            assert bad not in pub, f"小红书文案仍硬编码: {bad}"
+
+    def test_constants_referenced(self):
+        src = Path(__file__).resolve().parents[1].joinpath('core/report_html.py').read_text(encoding='utf-8')
+        for good in ('REFINED_HIT_SCORE', 'THETA_EVIDENCE_FLOOR',
+                     'THETA_INTERVAL_LOW_1P', 'THETA_INTERVAL_LOW_2P',
+                     'THETA_INTERVAL_LOW', 'ACTIVE_QUANTILE'):
+            assert good in src, f"图注未引用常量: {good}"
+
+    def test_rendered_caption_matches_constants(self):
+        """渲染后的文案数字 == 常量值（防止插值写错）。"""
+        import tempfile
+        from core.report_html import _write_html
+        import sqlite3
+        from store.db import init_db
+        con = sqlite3.connect(":memory:"); con.row_factory = sqlite3.Row; init_db(con)
+        cd = {"dates": [], "nt": {}, "margin": []}
+        with tempfile.TemporaryDirectory() as d:
+            out = _write_html(con, "2026-12-04", [], {"label": "-", "chg5d": None}, cd, out_dir=d)
+            html = out.read_text(encoding="utf-8")
+        con.close()
+        assert f"≥{E.REFINED_HIT_SCORE:.2f} 才命中" in html
+        assert f"0/1期 {E.THETA_INTERVAL_LOW_1P * 100:.0f}%" in html
+        # 终审修：M15 后文案为"连续映射",断言起坡点/满分点而非已失效的 TRIGGER
+        assert f"回撤自 {abs(E.REFINED_DD_START):.0f}% 起坡" in html
+        assert f"{abs(E.REFINED_DD_FULL):.0f}% 满分" in html
+
+
+class TestOverseasSnapshot:
+    """L13 终审（2026-12-04）：海外仪表不得是永不采集的死路径。
+
+    终审修：原测试用 `2026-11-{i+1}` 造出 11-31~11-40 等非法日期,
+    SQLite 不校验日期,恰好越过 30 行门槛 → 掩盖了 usNDX 只有 1 行历史的真 bug。
+    """
+
+    def test_usqqq_snapshot_with_valid_dates(self):
+        import datetime as dt
+        import sqlite3
+        from store.db import init_db
+        from core.config import INDEX_CODES
+        from core.report import _overseas_snapshot
+        assert "usQQQ.OQ" in INDEX_CODES, "海外指数必须在采集清单内"
+        assert "usNDX" not in INDEX_CODES, "usNDX 只有 1 根 K 线,不可用于 60 日仪表"
+        con = sqlite3.connect(":memory:"); con.row_factory = sqlite3.Row; init_db(con)
+        d0 = dt.date(2026, 1, 1)
+        for i in range(40):  # 合法连续日期
+            d = (d0 + dt.timedelta(days=i)).isoformat()
+            con.execute("INSERT INTO index_daily (index_code, date, close) VALUES (?, ?, ?)",
+                        ("usQQQ.OQ", d, 100.0 + i))
+        con.commit()
+        out = _overseas_snapshot(con)
+        assert "usQQQ.OQ" in out and out["usQQQ.OQ"]["name"] == "纳斯达克100(QQQ代理)"
+        assert out["usQQQ.OQ"]["chg"] > 0
+        con.close()
+
+    def test_only_one_row_returns_empty(self):
+        """负向：只有 1 行（usNDX 的真实情况）→ 仪表必须隐藏。"""
+        import sqlite3
+        from store.db import init_db
+        from core.report import _overseas_snapshot
+        con = sqlite3.connect(":memory:"); con.row_factory = sqlite3.Row; init_db(con)
+        con.execute("INSERT INTO index_daily (index_code, date, close) VALUES (?, ?, ?)",
+                    ("usQQQ.OQ", "2026-12-03", 100.0))
+        con.commit()
+        assert _overseas_snapshot(con) == {}, "历史不足 30 日时不得显示仪表"
+        con.close()
+
+    def test_no_kospi_dead_path(self):
+        """KOSPI 无可用腾讯代码 → 不得保留永远为空的查询路径。"""
+        src = Path(__file__).resolve().parents[1].joinpath('core/report.py').read_text(encoding='utf-8')
+        i = src.find('def _overseas_snapshot')
+        block = src[i:i+900]
+        sql_lines = [l for l in block.splitlines() if 'index_code=' in l or 'WHERE index_code' in l]
+        assert not any('kospi' in l.lower() for l in sql_lines), "KOSPI 死路径未清除"
+        assert any("'usQQQ.OQ'" in l for l in sql_lines), "QQQ 代理查询未接入"
+

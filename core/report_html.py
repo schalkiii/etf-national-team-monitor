@@ -12,6 +12,13 @@ from datetime import datetime
 from pathlib import Path
 
 from core.config import ETF_POOL, REPORT_DIR, PROJECT_ROOT
+# L11(2026-12-04 审计)：图注数字引用常量,杜绝同文件两处不同口径。
+from core.nt_estimate import (
+    REFINED_HIT_SCORE, THETA_EVIDENCE_FLOOR,
+    REFINED_DD_START, REFINED_DD_FULL, REFINED_BULL_DISCOUNT,
+    ACTIVE_QUANTILE, THETA_INTERVAL_LOW, THETA_INTERVAL_LOW_2P,
+    THETA_INTERVAL_LOW_1P, THETA_INTERVAL_HIGH,
+)
 from store.db import atomic_write
 
 _LIGHT_COLOR_MAP = {"红": "#d63031", "绿": "#00a65a", "灰": "#95a5a6"}
@@ -434,7 +441,7 @@ tr:hover td {{ background: var(--paper-2); }}
   </div>
   <p style="font-size:14px; margin:8px 0 10px;">{nt_card.get('label') or '最近活跃日'}（{nt_card.get('date') or nt_last_active_date or '—'}）国家队估算净{'增持' if (nt_card_val or 0) >= 0 else '减持'} <b>{abs(nt_card_val or 0):.0f} 亿</b>（{nt_days_total} 个交易日中 {nt_n_active} 天标记为国家队活跃，窗口累计 {nt_cum_safe:+,.0f} 亿）。判定已下沉到 ETF 级：逐标的用自身历史申赎分位 + 回撤语境 + 收盘位置 + 超额量打分，命中才计入；归因 θ 按证据强度连续折算，<b>不是活跃日全归因</b>。</p>
   <div id="mainChart" class="chart"></div>
-  <p class="footnote">上图：左轴为八只核心宽基<b>合计份额</b>（亿份，交易所登记值，<b>全市场所有持有人合计，非国家队持仓</b>）；右1轴为上证指数；右2轴（紫色）为<b>国家队累计估算</b>（活跃日估算的逐日累加，<b>可升可降</b>，不代表当前持仓市值）。绿色底带为历史「机会共振」日；<b>紫色竖虚线为官宣/护盘事件</b>（如 2026-07-20 汇金/国新/诚通官宣增持、07-13 急跌保卫战、07-16 科创杀跌日，悬停可看日期）。下图柱：当日净申购——<b>红柱为国家队估算买入、绿柱为估算卖出</b>（卖出=总净赎回达历史 90 分位的「疑似撤退日」，同样 ×θ 折算）；<b>灰柱为全市场总净申购（未归因对照）</b>，与红绿柱同轴同单位，可直接比量级——两者的差额即被归因规则剔除的部分。份额在指数下行段阶梯式跳增，是一级市场大额申购的直接足迹。估算口径（refined）：逐 ETF 判断——净申购达自身历史 90 分位（量级）+ 跟踪指数距 20 日高点回撤 ≥3%（语境）+ 收盘位置与超额量（形态/量能）多证据评分 ≥0.55 才命中；命中标的的净申购 × θ_eff 累加，θ_eff = 锚点 θ × (0.45 + 0.55 × 证据分)，证据越弱折扣越大。区间（下限随锚点样本自适应：1 期 40%、2 期 50%、≥3 期 60% ~ 全归因 100%）诚实表达"含非国家队资金"的不确定——三个口径（净申购/超额成交/净主动买入）在券商研报中本就差近一倍，故只给区间不给精确数。其余交易日计零，不冒充。</p>
+  <p class="footnote">上图：左轴为八只核心宽基<b>合计份额</b>（亿份，交易所登记值，<b>全市场所有持有人合计，非国家队持仓</b>）；右1轴为上证指数；右2轴（紫色）为<b>国家队累计估算</b>（活跃日估算的逐日累加，<b>可升可降</b>，不代表当前持仓市值）。绿色底带为历史「机会共振」日；<b>紫色竖虚线为官宣/护盘事件</b>（如 2026-07-20 汇金/国新/诚通官宣增持、07-13 急跌保卫战、07-16 科创杀跌日，悬停可看日期）。下图柱：当日净申购——<b>红柱为国家队估算买入、绿柱为估算卖出</b>（卖出=总净赎回达历史 {ACTIVE_QUANTILE * 100:.0f} 分位的「疑似撤退日」，同样 ×θ 折算）；<b>灰柱为全市场总净申购（未归因对照）</b>，与红绿柱同轴同单位，可直接比量级——两者的差额即被归因规则剔除的部分。份额在指数下行段阶梯式跳增，是一级市场大额申购的直接足迹。估算口径（refined）：逐 ETF 判断——净申购达自身历史 {ACTIVE_QUANTILE * 100:.0f} 分位（量级）+ 跟踪指数距 20 日高点回撤自 {abs(REFINED_DD_START):.0f}% 起坡、{abs(REFINED_DD_FULL):.0f}% 满分（连续映射/语境）+ 收盘位置与超额量（形态/量能）多证据评分 ≥{REFINED_HIT_SCORE:.2f} 才命中；命中标的的净申购 × θ_eff 累加，θ_eff = 锚点 θ × ({THETA_EVIDENCE_FLOOR} + {1 - THETA_EVIDENCE_FLOOR} × 证据分)，证据越弱折扣越大。区间（下限随锚点样本自适应：0/1期 {THETA_INTERVAL_LOW_1P * 100:.0f}%、2期 {THETA_INTERVAL_LOW_2P * 100:.0f}%、≥3期 {THETA_INTERVAL_LOW * 100:.0f}% ~ θ_active×100%（θ>1 时可超总净申购））诚实表达"含非国家队资金"的不确定——三个口径（净申购/超额成交/净主动买入）在券商研报中本就差近一倍，故只给区间不给精确数。其余交易日计零，不冒充。</p>
 </section>
 
 <section id="g-landing">
@@ -569,7 +576,7 @@ tr:hover td {{ background: var(--paper-2); }}
         <tr><td>市场热度</td><td>两市成交额（沪+深）60 日滚动分位</td><td class="dn">分位 ≥80%（过热）</td><td class="up">分位 ≤20%（冷清）</td></tr>
         <tr><td>融资杠杆</td><td>沪市融资余额 5 日变化率（单边口径）</td><td class="dn">≥+1%（快速加杠杆）</td><td class="up">≤−1%（快速去杠杆）</td></tr>
         <tr><td>共振判定</td><td colspan="3">同色灯 ≥3 盏 → 危险共振（红）/ 机会共振（绿），否则中性。灰灯 = 中性区间或数据缺失。</td></tr>
-        <tr><td>国家队活跃日</td><td colspan="3">ETF 级四证打分（量级/回撤/位置/量能）≥0.55 → 命中标的净申购 × θ_eff（θ_eff=锚点θ×(0.45+0.55×证据分)）累加；指数收红且无回撤、无尾盘拉升形态时量级证据×0.6 抑制牛市抢筹误标。给自适应区间（下限随锚点期数：0/1期 40%、2期 50%、≥3期 60% ~ 全归因 100%）,其余日记 0。</td></tr>
+        <tr><td>国家队活跃日</td><td colspan="3">ETF 级四证打分（量级/回撤/位置/量能）≥{REFINED_HIT_SCORE} → 命中标的净申购 × θ_eff（θ_eff=锚点θ×({THETA_EVIDENCE_FLOOR}+{1 - THETA_EVIDENCE_FLOOR}×证据分)）累加；指数收红且无回撤、无尾盘拉升形态时量级证据×{REFINED_BULL_DISCOUNT} 抑制牛市抢筹误标。给自适应区间（下限随锚点期数：0/1期 {THETA_INTERVAL_LOW_1P * 100:.0f}%、2期 {THETA_INTERVAL_LOW_2P * 100:.0f}%、≥3期 {THETA_INTERVAL_LOW * 100:.0f}% ~ 全归因 {THETA_INTERVAL_HIGH * 100:.0f}%）,其余日记 0。</td></tr>
         <tr><td>份额折算清洗</td><td colspan="3">份额单日跳变 &gt;15% 进入候选：资产守恒（(1+Δ份额)×(1+Δ价) ≈ 折算比）且复权价连续 → 判折算，差分作废；次日反向大幅回归 → 判披露噪声，差分作废。原始披露值永不修改。</td></tr>
       </tbody>
     </table>
@@ -650,7 +657,7 @@ function renderMain(nDays) {{
       {{ left: 64, right: 118, top: 74, height: '34%' }},
       {{ left: 64, right: 118, top: '58%', bottom: 56 }}
     ],
-    dataZoom: [ {{type:'slider', xAxisIndex:[0,1], start:93, end:100, bottom:8, height:16,
+    dataZoom: [ {{type:'slider', xAxisIndex:[0,1], start:0, end:100, bottom:8, height:16,
                     borderColor:'#d5d0c5', fillerColor:'rgba(142,68,173,.08)'}},
                 {{type:'inside', xAxisIndex:[0,1]}} ],
     xAxis: [
@@ -690,18 +697,26 @@ function renderMain(nDays) {{
     ]
   }}, true);
 }}
-// 范围切换改为驱动 dataZoom（不切片:全部序列常驻,联动缩放,且全部档仍可回看）
-var RANGE_ZOOM = {{ '520': [74, 100], '250': [85, 100], '120': [93, 100], 'all': [0, 100] }};
+// L12(2026-12-04 审计)：范围切换改为驱动 dataZoom（不切片:全部序列常驻,联动缩放）。
+// 原 RANGE_ZOOM 是写死的百分比（74/85/93）,隐含假设 ~1500 个日期——库只有 300 日时
+// "近半年"档只显示最后 21 天。改为按实际日期数反算起止百分比。
+var N_DATES = (CD.dates || []).length;
+function zoomForRange(r) {{
+  if (r === 'all' || N_DATES <= 1) return [0, 100];
+  var n = parseInt(r, 10);  // 520/250/120 交易日
+  if (!n || n >= N_DATES) return [0, 100];
+  return [Math.max(0, 100 * (1 - n / N_DATES)), 100];
+}}
 function setRange(btn) {{
   document.querySelectorAll('#g-main .range-btn').forEach(function(b){{ b.classList.remove('active'); }});
   btn.classList.add('active');
   var r = btn.getAttribute('data-range');
-  var z = RANGE_ZOOM[r] || [0, 100];
+  var z = zoomForRange(r);
   mainChart.dispatchAction({{ type: 'dataZoom', start: z[0], end: z[1] }});
 }}
 renderMain(null);
-// 初始窗口=近半年（与按钮 active 档一致,dataZoom 93~100）
-mainChart.dispatchAction({{ type: 'dataZoom', start: RANGE_ZOOM['120'][0], end: 100 }});
+// 初始窗口=近半年（与按钮 active 档 120 一致）
+(function(){{ var z = zoomForRange('120'); mainChart.dispatchAction({{ type: 'dataZoom', start: z[0], end: z[1] }}); }})();
 
 // ---- 结构与轮动（轮动窗口可调: 60/20/120/250 日）----
 structChart.setOption({{
@@ -738,21 +753,22 @@ function setRot(btn) {{
 renderRot('20');
 
 // ---- 图5: 两融（窗口可调: 120/250/全,默认最短120日）----
-var MARGIN_ZOOM = {{ '120': [93, 100], '250': [85, 100], 'all': [0, 100] }};
 marginChart.setOption({{
   tooltip: tipStyle,
   grid: {{ left: 70, right: 20, top: 14, bottom: 32 }},
   xAxis: Object.assign({{type:'category', data:CD.dates, axisLabel:{{formatter:function(v){{return v.slice(0,7);}}, color:'#5d6d7e', fontSize:10}}}}, axisStyle),
   yAxis: Object.assign({{type:'value', scale:true}}, axisStyle),
-  dataZoom: [ {{type:'inside', start:93, end:100}} ],
+  dataZoom: [ {{type:'inside', start:0, end:100}} ],
   series: [{{ type:'line', data:CD.margin, showSymbol:false, connectNulls:true,
     lineStyle:{{width:1.5, color:'#7d6d8f'}} }}]
 }});
 function setMargin(btn) {{
   document.querySelectorAll('.margin-btn').forEach(function(b){{ b.classList.remove('active'); }});
   btn.classList.add('active');
-  var z = MARGIN_ZOOM[btn.getAttribute('data-margin')] || [0, 100];
-  marginChart.dispatchAction({{ type: 'dataZoom', start: z[0], end: z[1] }});
+  // L12(2026-12-04 终审修)：原 `zoomForRange(r)` 的 r 未定义（ReferenceError）,
+  // 按钮点击只高亮不缩放。同时删除死变量 MARGIN_ZOOM。
+  var mz = zoomForRange(btn.getAttribute('data-margin'));
+  marginChart.dispatchAction({{ type: 'dataZoom', start: mz[0], end: mz[1] }});
 }}
 
 // ---- 图4: 单ETF（双 panel + 共享 dataZoom,下 panel 日期轴在缩略框上方可见）----

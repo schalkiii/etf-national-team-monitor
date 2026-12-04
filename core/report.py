@@ -335,7 +335,7 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
                                         n_anchor_periods=theta_n_periods,
                                         invalid_reasons=invalid_delta if has_invalid else None)
     nt_aligned = align_to_grid(nt_est, dates_out)
-    # theta 对外暴露基础锚点值（P1-5/R1 契约 [0.2,1.0],下界 2026-12-03 从 0.5 放宽）;
+    # theta 对外暴露基础锚点值（M4 契约 [0.2,1.5],下界 P1-5 从 0.5 放宽、上界 M4 从 1.0 放宽）;
     # 当日实际连续归因系数另设 theta_effective,供区间图注展示。
     di = {d: i for i, d in enumerate(nt_est["dates"])}
     nt_theta_used = theta_active
@@ -441,7 +441,9 @@ def _fetch_chart_data(con: sqlite3.Connection, date: str) -> dict:
         "structure": structure, "rotation": rotation, "detail": detail,
         "nt": {"daily": nt_aligned["daily"], "cum": nt_aligned["cum"], "total": nt_aligned["total"],
                "active": nt_aligned["active"], "dates": dates_out,
-               "low": nt_aligned.get("low"), "high": nt_aligned.get("high"),
+               # L14(2026-12-04 审计)：low/high 全量数组（各 ~1500 数字）烘进 HTML
+               # 但前端零使用,只经 card 消费 → 纯 payload 膨胀。移除全量数组。
+               # 需要完整区间序列的下游应直接调 estimate_nt_series_refined。
         "theta": nt_theta_used, "n_active": nt_est["n_active"], "events": events_out,
                "n_buy": nt_est["n_buy"],
                "n_sell": nt_est["n_sell"],
@@ -480,19 +482,22 @@ def _core_lights_summary(signals) -> dict:
 
 
 def _overseas_snapshot(con: sqlite3.Connection) -> dict:
-    """海外市场背景（尽力而为）：KOSPI/纳指近60日涨跌。数据缺失返回空(前端隐藏)。
-    指数代码若有采集则用,否则优雅降级。"""
+    """海外市场背景（尽力而为）：纳斯达克100 近60日涨跌（QQQ ETF 代理）。
+
+    L13(2026-12-04 审计)：原实现查 `kospi200`/`ndx`,但两者都不在 INDEX_CODES,
+    采集层永不写入 → 海外仪表永远是空的死路径。改为 usNDX（腾讯接口实测可取,
+    已加入 INDEX_CODES）;KOSPI 无可用腾讯代码,直接移除而非保留空占位。
+    """
     out = {}
-    for key, label in [("kospi200", "KOSPI200"), ("ndx", "纳斯达克100")]:
-        try:
-            rows = con.execute(
-                "SELECT date, close FROM index_daily WHERE index_code=? AND close IS NOT NULL ORDER BY date DESC LIMIT 61",
-                (key,)).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        if len(rows) >= 30:
-            chg = (rows[0]["close"] / rows[-1]["close"] - 1) * 100
-            out[key] = {"name": label, "chg": round(chg, 2)}
+    try:
+        rows = con.execute(
+            "SELECT date, close FROM index_daily WHERE index_code='usQQQ.OQ' "
+            "AND close IS NOT NULL ORDER BY date DESC LIMIT 61").fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    if len(rows) >= 30:
+        chg = (rows[0]["close"] / rows[-1]["close"] - 1) * 100
+        out["usQQQ.OQ"] = {"name": "纳斯达克100(QQQ代理)", "chg": round(chg, 2)}
     return out
 
 

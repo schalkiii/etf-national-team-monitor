@@ -24,6 +24,12 @@ import argparse
 import json
 import re
 import sys
+
+# L11/终审修：文案策略数字引用单一真相,避免与网页/飞书口径分叉。
+from core.nt_estimate import (
+    REFINED_HIT_SCORE, THETA_EVIDENCE_FLOOR, THETA_INTERVAL_LOW,
+    THETA_INTERVAL_LOW_2P, THETA_INTERVAL_LOW_1P, THETA_INTERVAL_HIGH,
+)
 import urllib.request
 from pathlib import Path
 
@@ -105,8 +111,11 @@ def build_content(cd: dict, date: str) -> tuple[str, str]:
         "图6-7：信号热力图 + 市场热度",
         "",
         "口径说明：活跃日 = ETF 级四证打分（净申购分位+指数回撤+收盘位置+超额量）"
-        "≥0.55 命中；归因 θ_eff = 锚点θ×(0.45+0.55×证据分)，区间下限随锚点期数自适应"
-        "（0/1期40%、2期50%、≥3期60%~全归因100%），诚实表达含非国家队资金的不确定；"
+        f"≥{REFINED_HIT_SCORE} 命中；归因 θ_eff = 锚点θ×"
+        f"({THETA_EVIDENCE_FLOOR}+{1 - THETA_EVIDENCE_FLOOR}×证据分)，区间下限随锚点期数自适应"
+        f"（0/1期{THETA_INTERVAL_LOW_1P * 100:.0f}%、2期{THETA_INTERVAL_LOW_2P * 100:.0f}%、"
+        f"≥3期{THETA_INTERVAL_LOW * 100:.0f}%~全归因{THETA_INTERVAL_HIGH * 100:.0f}%），"
+        "诚实表达含非国家队资金的不确定；"
         "静默日估算为 0，不冒充。数据源：交易所官方份额披露。",
         "",
         "#ETF #国家队 #A股 #量化 #理财",

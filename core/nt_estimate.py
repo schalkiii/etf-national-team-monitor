@@ -22,7 +22,8 @@ from __future__ import annotations
 ACTIVE_P90_MIN_DAYS = 60     # 样本 <60 日时 p90 不可估,活跃日判定整体关闭
 ACTIVE_QUANTILE = 0.90       # 总净申购量级分位门槛
 STRONG_PROTECT_DROP_PCT = -1.0   # 强护盘语境: 指数单日跌幅 ≤ -1%
-THETA_ACTIVE_CLAMP = (0.2, 1.0)  # θ_active 截断区间（P1-5:下界 0.5→0.2,低占比标的不被抬高）
+THETA_ACTIVE_CLAMP = (0.2, 1.5)  # θ_active 截断区间（M4:上限 1.0→1.5,允许 θ>1 的合法语义）
+# 注：P1-5 曾把下界 0.5→0.2;M4 把上限放宽到 THETA_ACTIVE_MAX_RAW,避免把"国家队增持超总增量"(θ>1)压成全归因。
 THETA_ACTIVE_MIN_DELTA_NT = 5.0  # 建仓期国家队增量 <5 亿份的锚点区间不参与均值
 THETA_ACTIVE_MAX_RAW = 1.5       # 原始 θ >1.5 的区间不参与均值(异常外推)
 
@@ -31,7 +32,11 @@ THETA_ACTIVE_MAX_RAW = 1.5       # 原始 θ >1.5 的区间不参与均值(异�
 # ----------------------------------------------------------------
 REFINED_MIN_DAYS = 60             # 单 ETF 自身历史样本 <60 日 → p90 不可估,该 ETF 不参与 refined
 REFINED_Q_FULL = 1.0              # flow / 自身 p90 ≥1 → 量级证据满分
-REFINED_DD_TRIGGER = -3.0         # 回撤语境触发（跟踪指数距 20 日高点 ≤-3%）
+# M15(2026-12-04 终审修)：连续映射起坡点。原 REFINED_DD_TRIGGER=-3.0 在
+# M15 后已不参与计算（仅文案引用）,实为死常量;保留为文档语义并新增 START。
+REFINED_DD_TRIGGER = -3.0         # 历史触发点（文档语义,算法已改连续映射）
+REFINED_DD_START = -2.0           # 连续映射起坡点（M15）
+REFINED_BULL_DISCOUNT = 0.6       # 牛市抢筹误标抑制系数（L11 常量化）
 REFINED_DD_FULL = -5.0            # 回撤证据满分（≤-5%）
 REFINED_VOL_TRIGGER = 1.0         # 超额量触发（当日成交额 / 20日均 >1）
 REFINED_VOL_FULL = 2.0            # 超额量证据满分（≥2x）
@@ -49,19 +54,27 @@ THETA_INTERVAL_HIGH = 1.00        # 区间上限系数（全归因上界）
 
 
 def estimate_theta_active(theta_by_period: dict[str, dict]) -> tuple[float, int]:
-    """θ_active：取所有锚点区间里 ΔNT>0 的正建仓期 θ 均值（截断到保守区间）。
+    """θ_active：取所有锚点区间里 ΔNT>0 的正建仓期 θ 均值。
 
     参数为 calibration.estimate_theta 的输出（{period: {theta, delta_nt_yi, valid,...}}）。
     返回 (theta_active, 参与均值的建仓期数)。无有效区间时返回 (1.0, 0)——全归因,
-    不冒充已标定。"""
+    不冒充已标定。
+
+    M4(2026-12-04 审计)：原实现 `min(theta, 1.0)` 把 θ>1 截成 1.0 参与均值,
+    系统性抬高 θ_active。θ>1 是合法语义（国家队增持超总增量、同期他人净赎回,
+    calibration.py 与 README 均已明确）,真实库 2025Q1 θ=1.211 被压成 1.0。
+    改为保留原值参与均值,clamp 上限放宽到 THETA_ACTIVE_MAX_RAW=1.5。
+    """
     active_thetas = []
     for v in theta_by_period.values():
         if (v.get("valid") and v.get("delta_nt_yi", 0) > THETA_ACTIVE_MIN_DELTA_NT
                 and v.get("theta") and 0 < v["theta"] <= THETA_ACTIVE_MAX_RAW):
-            active_thetas.append(min(v["theta"], 1.0))
+            active_thetas.append(v["theta"])  # M4：不再截断
     if not active_thetas:
         return 1.0, 0
-    lo, hi = THETA_ACTIVE_CLAMP
+    # 终审修：θ>1.5 的区间已在上面过滤,均值恒 <=THETA_ACTIVE_MAX_RAW,
+    # 上限 clamp 不可达。直接用 MAX_RAW 作上界,消除恒假分支。
+    lo, hi = THETA_ACTIVE_CLAMP[0], THETA_ACTIVE_MAX_RAW
     return round(min(max(sum(active_thetas) / len(active_thetas), lo), hi), 3), len(active_thetas)
 
 
@@ -295,8 +308,16 @@ def estimate_nt_series_refined(
                 q_evidence = min(REFINED_Q_FULL, flow / p90_i)
 
                 dd = _drawdown_from_series(idx_by_code.get(code) or idx_map, d1)
-                dd_evidence = (min(1.0, abs(dd) / abs(REFINED_DD_FULL))
-                               if dd is not None and dd <= REFINED_DD_TRIGGER else 0.0)
+                # M15(2026-12-04 审计)：原实现是 0→0.6 阶跃（dd=-2.99→0,
+                # dd=-3.00→min(1,3/5)=0.6）,乘 W_DD=0.2 后得分跳 0.12,
+                # 足以把某些标的从 0.43 推过 0.55 门槛。与量能证据的连续斜坡不同构。
+                # 改为连续映射：-2% 起坡、-5% 满分,中间线性。
+                if dd is None:
+                    dd_evidence = 0.0
+                else:
+                    _dd_start = REFINED_DD_START  # 连续映射起坡点
+                    _dd_span = abs(REFINED_DD_FULL) - abs(_dd_start)  # 5-2=3
+                    dd_evidence = min(1.0, max(0.0, (abs(dd) - abs(_dd_start)) / _dd_span))
 
                 feat = (etf_features.get(code) or {}).get(d1) or {}
                 pos = feat.get("pos", 0.5)
@@ -312,7 +333,7 @@ def estimate_nt_series_refined(
                 pos_evidence = min(1.0, max(0.0, pos))
                 if (idx_chg is not None and idx_chg > 0
                         and dd_evidence == 0.0 and pos_evidence < 0.7):
-                    q_evidence *= 0.6
+                    q_evidence *= REFINED_BULL_DISCOUNT
                 score = (W_Q * q_evidence + W_DD * dd_evidence
                          + pos_evidence * W_POS + W_VOL * vol_evidence)
                 if score < REFINED_HIT_SCORE:

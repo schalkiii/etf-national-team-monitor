@@ -23,9 +23,19 @@ class TestIndexCodeFormat:
         assert not bad, f"指数代码格式非法: {bad}"
 
     def test_index_codes_derived_from_pool(self):
-        """INDEX_CODES 必须覆盖所有 ETF 跟踪指数 + 上证背景。"""
-        expected = {v["index"] for v in ETF_POOL.values()} | {"sh000001"}
+        """INDEX_CODES 覆盖所有 ETF 跟踪指数 + 上证背景 + 海外背景（usQQQ.OQ = 纳指100代理）。"""
+        # L13：usNDX 由海外快照仪表使用,腾讯接口实测可取（2026-12-04）
+        expected = {v["index"] for v in ETF_POOL.values()} | {"sh000001", "usQQQ.OQ"}
         assert expected == set(INDEX_CODES)
+
+    def test_overseas_index_available(self):
+        """L13 终审：海外仪表必须用能返回完整历史的 usQQQ.OQ。
+
+        usNDX 实测只有 1 根 K 线（腾讯对美股指数不返回历史）,不可用。
+        """
+        assert "usQQQ.OQ" in INDEX_CODES
+        assert "usNDX" not in INDEX_CODES, "usNDX 只有 1 行历史,不得作为仪表数据源"
+        assert "kospi200" not in INDEX_CODES and "ndx" not in INDEX_CODES
 
 
 class TestShenzhenSeriesPrefix:

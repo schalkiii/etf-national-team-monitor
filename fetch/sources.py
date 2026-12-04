@@ -109,11 +109,18 @@ def _parse_kline_rows(rows: list) -> list[tuple]:
             date = r[0]
             o, c, h, low = float(r[1]), float(r[2]), float(r[3]), float(r[4])
             vol = float(r[5])
+            # L13 终审修(2026-12-04)：美股区间行的第 7 列可能是结构化 dict
+            # （分红/复权元数据,如 {'FHcontent':..., 'cqr':...}）,float(dict) 抛 TypeError
+            # 会穿透 backfill_klines → daily_job 崩溃。非标量一律视作 amount 缺失。
+            raw_amount = r[6] if len(r) > 6 else None
+            if isinstance(raw_amount, (dict, list)) or raw_amount in ("", None):
+                amount = None
+            else:
+                amount = float(raw_amount)
             # amount 缺失即 None（消费方 _market_amount 已容忍 null）;
             # 不做均价×量估算——估算值无标记静默入库,违反口径诚实纪律
-            amount = float(r[6]) if len(r) > 6 and r[6] not in ("", None) else None
             out.append((date, o, c, h, low, vol, amount))
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, TypeError):
             continue
     return out
 

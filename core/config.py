@@ -46,7 +46,10 @@ ETF_POOL = {
 CORE_CODES = [c for c, v in ETF_POOL.items() if v["tier"] == "core"]
 
 # 估算净申购用的指数集（指数日线抓取去重清单）
-INDEX_CODES = sorted({v["index"] for v in ETF_POOL.values()} | {"sh000001"})  # 含上证综指作背景
+# L13(2026-12-04 终审修)：海外仪表用 usQQQ.OQ（QQQ ETF,纳斯达克100 代理）。
+# 原接入的 usNDX 实测只有最新 1 根 K 线（腾讯接口对美股指数不返回历史）→ 仪表永远空;
+# usQQQ.OQ 实测 1376 行完整历史。KOSPI 无可用腾讯代码,不接。
+INDEX_CODES = sorted({v["index"] for v in ETF_POOL.values()} | {"sh000001", "usQQQ.OQ"})
 
 # ---------------------------------------------------------------
 # 数据源

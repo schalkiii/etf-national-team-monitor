@@ -98,7 +98,11 @@ jobs:
 
       - name: Sync report to site
         run: |
-          latest=$(ls -t "$ETF_NTM_HOME"/reports/etf_ntm_*.html | head -1)
+          # actionlint/shellcheck SC2012：用 find 替代 `ls -t | head`
+          # （ls 对非字母数字文件名不可靠;且若将来为本 workflow 加 `shell: bash`
+          # 带 -o pipefail,`ls | head` 会因 SIGPIPE 失败）。
+          latest=$(find "$ETF_NTM_HOME"/reports -maxdepth 1 -name 'etf_ntm_*.html' \
+            -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
           test -n "$latest" || { echo "::error::未找到报告文件"; exit 1; }
           cp "$latest" site/index.html
           echo "snapshot: $(basename "$latest")"

@@ -72,19 +72,10 @@ jobs:
           # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary。
           # 注意不能用 heredoc——YAML `run: |` 保留缩进,heredoc 内 Python 带缩进会
           # IndentationError(2026-12-03 实测:只回显未执行)。改用 python -c。
-          python -c "
-          import os, sqlite3
-          try:
-              db = os.path.join(os.environ.get('ETF_NTM_HOME', 'data'), 'etf_ntm.db')
-              con = sqlite3.connect(db)
-              n = con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
-              d = con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
-              con.close()
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
-                  f.write(f'### 采集摘要\\n- 份额行数: {n}\\n- 最新数据日: {d}\\n')
-          except Exception as e:
-              print(f'summary 写入失败(不影响主流程): {type(e).__name__}')
-          " || true
+          # R11(2026-12-03 审计)：采集健康度写入 run summary。
+          # 用单行 python -c：多行字符串在 bash 里会被拆成多条命令(实测未执行),
+          # heredoc 则因 YAML `run: |` 保留缩进而 IndentationError。
+          python -c "import os,sqlite3;db=os.path.join(os.environ.get('ETF_NTM_HOME','data'),'etf_ntm.db');con=sqlite3.connect(db);n=con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];d=con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0];con.close();open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8').write(f'### 采集摘要\n- 份额行数: {n}\n- 最新数据日: {d}\n');print(f'summary ok: {n} 行, {d}')" || true
 
       - name: Sync report to site
         run: |

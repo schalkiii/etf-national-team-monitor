@@ -69,19 +69,22 @@ jobs:
           fi
           # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary,
           # 失败排查不再靠逐步骤翻日志。
-          python - <<'PYEOF'
+          # R11(2026-12-03 审计)：把采集健康度与数据日期写进 run summary。
+          # 注意不能用 heredoc——YAML `run: |` 保留缩进,heredoc 内 Python 带缩进会
+          # IndentationError(2026-12-03 实测:只回显未执行)。改用 python -c。
+          python -c "
           import os, sqlite3
-          db = os.path.join(os.environ.get("ETF_NTM_HOME", "data"), "etf_ntm.db")
           try:
+              db = os.path.join(os.environ.get('ETF_NTM_HOME', 'data'), 'etf_ntm.db')
               con = sqlite3.connect(db)
-              n = con.execute("SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL").fetchone()[0]
-              d = con.execute("SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL").fetchone()[0]
+              n = con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
+              d = con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
               con.close()
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-                  f.write(f"### 采集摘要\n- 份额行数: {n}\n- 最新数据日: {d}\n")
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+                  f.write(f'### 采集摘要\\n- 份额行数: {n}\\n- 最新数据日: {d}\\n')
           except Exception as e:
-              print(f"summary 写入失败(不影响主流程): {type(e).__name__}")
-          PYEOF
+              print(f'summary 写入失败(不影响主流程): {type(e).__name__}')
+          " || true
 
       - name: Sync report to site
         run: |
@@ -181,18 +184,20 @@ jobs:
         run: |
           test -s data/etf_ntm.db || { echo "无 DB 可推,跳过"; exit 0; }
           # WAL 尾部写入必须 checkpoint 到主库,否则快照丢失尾部事务
-          python - <<'PYEOF'
+          # WAL 尾部写入必须 checkpoint 到主库,否则快照丢失尾部事务。
+          # 注意不能用 heredoc——YAML `run: |` 保留缩进,heredoc 内 Python 带缩进会
+          # IndentationError 导致 checkpoint 与校验从未执行(2026-12-03 实测发现)。
+          python -c "
           import sqlite3
           con = sqlite3.connect('data/etf_ntm.db')
           con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-          # 内容校验：份额表必须有数据且最新日期不为空
           n = con.execute('SELECT COUNT(*) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
           d = con.execute('SELECT MAX(date) FROM etf_daily WHERE shares IS NOT NULL').fetchone()[0]
           con.close()
           if n == 0 or not d:
-              raise SystemExit('::error::DB 快照校验失败:份额数据为空或日期缺失')
+              raise SystemExit('DB 快照校验失败:份额数据为空或日期缺失')
           print(f'DB 校验通过: {n} 行份额,最新 {d}')
-          PYEOF
+          "
           cd data
           git init -q
           git config user.name "github-actions[bot]"
